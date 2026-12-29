@@ -67,7 +67,7 @@ type actionsStandIn struct {
 	busy    map[int64]bool
 	refused []int64
 	// containerUp, when set, says whether the place's container runs; up
-	// records its answer at each removal.
+	// records its answer at each removal asked for.
 	containerUp func() bool
 	up          []bool
 }
@@ -204,6 +204,9 @@ func (a *actionsStandIn) serve(w http.ResponseWriter, r *http.Request) {
 			"encodedJITConfig": jit})
 	case r.Method == http.MethodDelete && strings.HasPrefix(path, "/tenant/_apis/distributedtask/pools/0/agents/"):
 		id, _ := strconv.ParseInt(strings.TrimPrefix(path, "/tenant/_apis/distributedtask/pools/0/agents/"), 10, 64)
+		if a.containerUp != nil {
+			a.up = append(a.up, a.containerUp())
+		}
 		if a.busy[id] {
 			// GitHub's answer, as it refused a runner it had given a job.
 			a.refused = append(a.refused, id)
@@ -212,9 +215,6 @@ func (a *actionsStandIn) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.removed = append(a.removed, id)
-		if a.containerUp != nil {
-			a.up = append(a.up, a.containerUp())
-		}
 		reply(http.StatusNoContent, nil)
 	default:
 		a.stray = append(a.stray, r.Method+" "+r.URL.String())
@@ -741,6 +741,9 @@ func TestJobRunsThroughTheAgentAndOutlivesACoordinatorRestart(t *testing.T) {
 	if len(e.registrations()) != 1 {
 		t.Errorf("%d containers ran, want 1", len(e.registrations()))
 	}
+	if strings.Contains(e.logs(), "job stopped at the configured time limit") {
+		t.Error("a normally completed job was reported as stopped at its limit")
+	}
 	e.noSecrets(seen.jits)
 }
 
@@ -753,9 +756,9 @@ func TestCrashedPlaceIsCleanedUpAndItsJobPlacedAgain(t *testing.T) {
 	first, _ := e.container()
 
 	// The place runner dies before the job reaches its runner, as when the
-	// coordinator's machine loses it or the SSH connection drops: the agent
-	// stops the container, the runner nobody used is removed, and the job
-	// gets a new runner in the place.
+	// coordinator's machine loses it: the runner nobody used is removed, and
+	// the job gets a new runner in the place, whose agent has the first one,
+	// still waiting for its place runner to reconnect, stop its container.
 	run, _ := e.placeRun()
 	syscall.Kill(run.PID, syscall.SIGKILL)
 	e.eventually("a second container starts", func() bool { return len(e.registrations()) == 2 })
@@ -981,6 +984,27 @@ func TestSpareRunnerGivenAJobAsItsJobIsCancelledKeepsRunning(t *testing.T) {
 	e.noSecrets(seen.jits)
 }
 
+// Intent (README, "Setup file", network): a Docker place that names a Docker
+// network runs each job's container on that network, so a firewall on the
+// network's bridge applies to the place's jobs.
+func TestDockerPlaceRunsItsJobsOnItsNetwork(t *testing.T) {
+	e := newE2E(t)
+	e.cfg.Machines[0].Places[0].Network = "runner-jobs"
+	e.save()
+	e.actions.send(scaleset.JobAvailable{JobMessageBase: jobMessage(verifyJob(t), scaleset.MessageTypeJobAvailable)})
+	e.serve()
+	e.eventually("a container starts for the job", func() bool { pid, _ := e.container(); return pid > 0 })
+	want := " --network runner-jobs --entrypoint /bin/sh " + agent.DefaultDockerImage + " "
+	if docker := e.lines(filepath.Join(e.dir, "docker", "docker.log")); !slices.ContainsFunc(docker, func(l string) bool {
+		return strings.HasPrefix(l, "run ") && strings.Contains(l, want)
+	}) {
+		t.Errorf("docker ran %q, want a run with %q", docker, want)
+	}
+	if code := e.stop(); code != 0 {
+		t.Fatalf("the coordinator exited %d on SIGTERM", code)
+	}
+}
+
 // Intent (README, "Setup file", poolImages): a place serving two pools runs
 // each pool's job on that pool's image - two Ubuntu releases on the same place,
 // picked by the label the job asks for - and stays one place with one share of
@@ -1106,4 +1130,31 @@ func TestPlaceRunnerRefusesAPoolItsPlaceDoesNotServe(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(e.dir, "ssh.log")); !os.IsNotExist(err) {
 		t.Errorf("a refused place runner reached the machine: %v", err)
 	}
+}
+
+// Intent (README, "Setup file"): the coordinator reports which job hit
+// maxJobSeconds, even though its place runner exited normally after cleanup.
+func TestCoordinatorReportsJobLimit(t *testing.T) {
+	e := newE2E(t)
+	e.cfg.MaxJobSeconds = 3
+	e.save()
+	job := verifyJob(t)
+	e.actions.send(scaleset.JobAvailable{JobMessageBase: jobMessage(job, scaleset.MessageTypeJobAvailable)})
+	e.serve()
+	e.eventually("a container starts", func() bool { pid, _ := e.container(); return pid > 0 })
+	pid, _ := e.container()
+	run, _ := e.placeRun()
+	// A scale set can give the runner a different job than the one it was launched for.
+	actual := journeysJob(t)
+	actual.WorkflowRunID = 789123
+	e.startJobNamed(pid, actual.JobDisplayName)
+	e.actions.send(scaleset.JobStarted{RunnerID: 1, RunnerName: run.RunnerName, JobMessageBase: jobMessage(actual, scaleset.MessageTypeJobStarted)})
+	e.eventually("the place sees the job", func() bool { r, ok := e.placeRun(); return ok && r.Started })
+	e.eventually("the timed out job retires", func() bool { r, ok := e.placeRun(); return !ok || r.RunnerName != run.RunnerName })
+	for _, line := range e.lines(filepath.Join(e.dir, "coordinator-1.log")) {
+		if strings.Contains(line, "WARN") && strings.Contains(line, "maxJobSeconds=3") && strings.Contains(line, "run=789123") && strings.Contains(line, actual.JobDisplayName) && strings.Contains(line, run.RunnerName) {
+			return
+		}
+	}
+	t.Fatalf("no coordinator warning naming the stopped job, run and limit:\n%s", e.logs())
 }

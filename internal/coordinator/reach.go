@@ -13,7 +13,8 @@ import (
 
 // A machine whose agent cannot be reached rests. Its place runner records it
 // when ssh to the machine fails, which ssh says by exiting 255: the
-// connection was refused, timed out or dropped. While a machine rests its
+// connection was refused, timed out or dropped. A reading of the machine's
+// check that gets no answer records it too (refreshCheck). While a machine rests its
 // free places take no job, so no job is acquired and no runner registered for
 // them, and the job the runner was started for, waiting again, goes to
 // another place. Every reachAskEvery the coordinator asks the machine's agent
@@ -21,8 +22,10 @@ import (
 // places take jobs again.
 
 // machines is what the coordinator knows of its machines beyond the setup:
-// which rest because their agent could not be reached, and which macOS VMs
-// each Mac runs (vmlimit.go).
+// which rest because their agent could not be reached, which macOS VMs
+// each Mac runs (vmlimit.go), the readings that gate placement
+// (memfloor.go, diskfloor.go), and what each machine's own check says
+// (check.go).
 type machines struct {
 	// unreachable are the resting machines, by name, with when each was found
 	// unreachable, and reachAsked when each was last asked.
@@ -39,6 +42,40 @@ type machines struct {
 	VmReader vmReader
 	vms      map[string][]string
 	vmsRead  map[string]time.Time
+
+	// MemReader, set while serving, reads the free memory of each machine
+	// with a floor; Memory is the latest reading by machine.
+	MemReader memReader
+	Memory    map[string]MemoryReading
+
+	// DiskReader, set while serving, reads free disk when it counts
+	// (snapshot.countsDisk); Disk is the latest reading by machine.
+	DiskReader diskReader
+	Disk       map[string]DiskReading
+
+	// VMDiskReader, set while serving, reads what each virtual machine wrote
+	// on a machine under its stop line (diskstop.go). lowDiskSaid is what was
+	// last logged of a machine there with nothing to stop, diskOwed the place
+	// stopped there whose disk may still be there, which PlaceCleaner cleans
+	// again, and diskGivenBack when such a disk was last known to be gone, all
+	// by machine.
+	VMDiskReader  vmDiskReader
+	PlaceCleaner  placeCleaner
+	lowDiskSaid   map[string]string
+	diskOwed      map[string]*DiskOwed
+	diskGivenBack map[string]time.Time
+
+	// CheckReader, set while serving, reads the check of each machine that
+	// keeps one; Checks is the latest reading by machine, and checkSaid what
+	// was last logged of it.
+	CheckReader checkReader
+	Checks      map[string]CheckReading
+	checkSaid   map[string]string
+
+	// StatusReader, set while serving, reads GitHub's status for a setup that
+	// holds starts for an outage (outage.go); Outage is the latest reading.
+	StatusReader statusReader
+	Outage       OutageReading
 }
 
 func newMachines() machines {
@@ -48,11 +85,19 @@ func newMachines() machines {
 		Reach:       ReachAgent,
 		vms:         map[string][]string{},
 		vmsRead:     map[string]time.Time{},
+		Memory:      map[string]MemoryReading{},
+		Disk:        map[string]DiskReading{},
+
+		lowDiskSaid:   map[string]string{},
+		diskOwed:      map[string]*DiskOwed{},
+		diskGivenBack: map[string]time.Time{},
+		Checks:        map[string]CheckReading{},
+		checkSaid:     map[string]string{},
 	}
 }
 
 // sshFailed is ssh's exit code when it could not reach the machine or lost
-// it. The agent itself exits 0 to 3.
+// it. The agent itself exits 0 to 4.
 const sshFailed = 255
 
 // reachAskEvery is how often the coordinator asks a resting machine's agent.

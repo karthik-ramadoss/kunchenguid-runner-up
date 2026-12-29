@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +17,28 @@ func initialSetup(t *testing.T) *Config {
 	cfg := &Config{StateDir: t.TempDir(), GitHub: GitHub{Repos: []string{"octo-org/app"}}, Pools: []Pool{{Label: "ru-linux"}}}
 	cfg.Defaults()
 	return cfg
+}
+
+// Intent (issue #51, README "Setup file"): one setup file holds one JSON
+// object. Only whitespace may follow it, and unknown fields still fail.
+func TestParseConfigRequiresOneSetupObject(t *testing.T) {
+	setup, err := json.Marshal(initialSetup(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", " \t\r\n"} {
+		if _, err := ParseConfig(append(setup, suffix...)); err != nil {
+			t.Errorf("valid setup with suffix %q: %v", suffix, err)
+		}
+	}
+	for _, suffix := range []string{"\n{}", "null", "\nNOT_JSON", "]"} {
+		if _, err := ParseConfig(append(setup, suffix...)); err == nil || !strings.Contains(err.Error(), "after the setup object") {
+			t.Errorf("expected a trailing data error for suffix %q, got %v", suffix, err)
+		}
+	}
+	if _, err := ParseConfig([]byte(`{"unknownField":true}`)); err == nil || !strings.Contains(err.Error(), `unknown field "unknownField"`) {
+		t.Errorf("expected an unknown field error, got %v", err)
+	}
 }
 
 // Intent (README, "Setup file"): a pool label GitHub's own runners, or every
@@ -43,6 +66,145 @@ func TestOwnersRoomMustLeaveThePlacesSomething(t *testing.T) {
 		Places: []Place{{ID: "lima-1", Provider: ProviderDocker, Pools: []string{"ru-linux"}, Cores: 2, MemoryMB: 2048}}}}
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "the room kept for its owner") {
 		t.Fatalf("a machine whose owner keeps every core was accepted: %v", err)
+	}
+}
+
+// Intent (README, "Setup file", minAvailableMemoryMB; issue #56): a machine's
+// free-memory floor is a whole number of MB, read only where the agent can
+// read it, and refused when no place could ever start under it.
+func TestFreeMemoryFloorsNoPlaceCouldStartUnderAreRefused(t *testing.T) {
+	desk := func(floor int, os string) *Config {
+		cfg := initialSetup(t)
+		m := Machine{Name: "desk", SSH: []string{"ci@desk"}, OS: os, Cores: 16, MemoryMB: 32768, RoomCores: 4, RoomMemoryMB: 16384,
+			MinAvailableMemoryMB: floor,
+			Places:               []Place{{ID: "desk-1", Provider: ProviderDocker, Pools: []string{"ru-linux"}, Cores: 4, MemoryMB: 8192}}}
+		if os == "windows" {
+			m.Places[0].Provider, m.Places[0].Image = ProviderHyperV, `C:\runner-up\noble.vhdx`
+		}
+		cfg.Machines = []Machine{m}
+		return cfg
+	}
+	for _, tc := range []struct {
+		floor int
+		os    string
+		want  string
+	}{
+		{-1, "", "must not be negative"},
+		{32768, "", "must leave its places some of its memoryMB"},
+		// 30000 MB kept free leaves no room for the place's 8192 MB.
+		{30000, "", "never fit beside its machine's free-memory floor"},
+		{4096, "windows", "read only on Linux and macOS"},
+	} {
+		if err := desk(tc.floor, tc.os).Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("a floor of %d MB on %q: %v, want %q", tc.floor, tc.os, err, tc.want)
+		}
+	}
+	for _, floor := range []int{0, 4096} {
+		if err := desk(floor, "").Validate(); err != nil {
+			t.Errorf("a floor of %d MB was refused: %v", floor, err)
+		}
+	}
+	// A machine that counts no memory may still keep a floor.
+	cfg := desk(4096, "")
+	cfg.Machines[0].Cores, cfg.Machines[0].MemoryMB, cfg.Machines[0].RoomCores, cfg.Machines[0].RoomMemoryMB = 0, 0, 0, 0
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("a floor on a machine that counts nothing was refused: %v", err)
+	}
+}
+
+// Intent (README, "Machine check"): a check setting that could never be read,
+// such as a stop with no maximum age to read the check by, is refused.
+func TestMachineCheckSettingsThatCouldNeverBeReadAreRefused(t *testing.T) {
+	mac := func(maxAge int, stop bool, os string) *Config {
+		cfg := initialSetup(t)
+		m := Machine{Name: "mac", OS: os, CheckMaxAgeSeconds: maxAge, StopWhenCheckFails: stop,
+			Places: []Place{{ID: "mac-real", Provider: ProviderHost, Pools: []string{"ru-linux"}, Cores: 6, MemoryMB: 16384}}}
+		if os == "windows" {
+			m.SSH = []string{"ci@pc"}
+			m.Places[0].Provider = ProviderAccount
+		}
+		cfg.Machines = []Machine{m}
+		return cfg
+	}
+	for _, tc := range []struct {
+		maxAge int
+		stop   bool
+		os     string
+		want   string
+	}{
+		{-1, false, "", "checkMaxAgeSeconds must not be negative"},
+		{300, false, "windows", "checkMaxAgeSeconds is read only on Linux and macOS"},
+		{0, true, "", "stopWhenCheckFails needs checkMaxAgeSeconds"},
+	} {
+		if err := mac(tc.maxAge, tc.stop, tc.os).Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("maximum age %d, stop %v on %q: %v, want %q", tc.maxAge, tc.stop, tc.os, err, tc.want)
+		}
+	}
+	if err := mac(300, true, "").Validate(); err != nil {
+		t.Errorf("a checked machine was refused: %v", err)
+	}
+}
+
+// Intent (README, "Pools for some repositories"): a pool's list names
+// repositories the setup serves, and every repository keeps some pool.
+func TestPoolRepositoryListsThatCouldServeNothingAreRefused(t *testing.T) {
+	setup := func(first, second []string) *Config {
+		cfg := initialSetup(t)
+		cfg.GitHub.Repos = []string{"octo-org/app", "octo-org/public-fork"}
+		cfg.Pools = []Pool{{Label: "ru-mac", Repos: first}, {Label: "fork-linux", Repos: second}}
+		return cfg
+	}
+	for _, tc := range []struct {
+		first, second []string
+		want          string
+	}{
+		{[]string{}, nil, "repos"},
+		{[]string{"octo-org/other"}, nil, "octo-org/other"},
+		{[]string{"octo-org/app", "octo-org/app"}, nil, "once"},
+		{[]string{"octo-org/app"}, []string{"octo-org/app"}, `no pool serves "octo-org/public-fork"`},
+	} {
+		if err := setup(tc.first, tc.second).Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("pool repos %v and %v: %v, want %q", tc.first, tc.second, err, tc.want)
+		}
+	}
+	if err := setup([]string{"octo-org/app"}, nil).Validate(); err != nil {
+		t.Errorf("a pool limited to one repository was refused: %v", err)
+	}
+}
+
+// Intent (README, "Setup file", minFreeDiskMB): a machine's free-disk floor
+// is a whole number of MB, read only where the agent can read it.
+func TestFreeDiskFloorsAreReadOnlyOnLinuxAndMacOS(t *testing.T) {
+	mac := func(floor int, os string) *Config {
+		cfg := initialSetup(t)
+		m := Machine{Name: "mac", OS: os, Cores: 14, MemoryMB: 65536, MinFreeDiskMB: floor,
+			Places: []Place{{ID: "mac-real", Provider: ProviderHost, Pools: []string{"ru-linux"}, Cores: 6, MemoryMB: 16384}}}
+		if os == "windows" {
+			m.SSH = []string{"ci@pc"}
+			m.Places[0].Provider = ProviderAccount
+		}
+		cfg.Machines = []Machine{m}
+		return cfg
+	}
+	for _, tc := range []struct {
+		floor int
+		os    string
+		want  string
+	}{
+		{-1, "", "minFreeDiskMB must not be negative"},
+		{40960, "windows", "minFreeDiskMB is read only on Linux and macOS"},
+	} {
+		if err := mac(tc.floor, tc.os).Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("a disk floor of %d MB on %q: %v, want %q", tc.floor, tc.os, err, tc.want)
+		}
+	}
+	for _, floor := range []int{0, 40960} {
+		if err := mac(floor, "").Validate(); err != nil {
+			t.Errorf("a disk floor of %d MB was refused: %v", floor, err)
+		}
+	}
+	if err := mac(0, "windows").Validate(); err != nil {
+		t.Errorf("a Windows machine with no disk floor was refused: %v", err)
 	}
 }
 
@@ -115,6 +277,42 @@ func TestPoolImagesNoJobCouldRunOnAreRefused(t *testing.T) {
 		big := Place{ID: "lima-2", Provider: ProviderDocker, Pools: []string{"ru-large"}, Cores: 2, MemoryMB: 2048}
 		cfg.Machines = []Machine{{Name: "lima", SSH: []string{"ci@lima"}, Places: []Place{tc.p, big}}}
 		if err := cfg.Validate(); err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+			t.Errorf("%s: validate said %v, want %q", tc.why, err, tc.want)
+		}
+	}
+}
+
+// Intent (README, "Setup file", network): a place that names a Docker
+// network is refused when the setup loads unless it is a Docker place and
+// the name is one Docker takes as a network's.
+func TestDockerNetworksNoPlaceCouldJoinAreRefused(t *testing.T) {
+	for _, tc := range []struct {
+		why  string
+		p    Place
+		want string
+	}{
+		{"a host place", Place{Provider: ProviderHost, Network: "runner-jobs"},
+			`place "lima-1": only a Docker place joins a Docker network`},
+		{"another container's network", Place{Provider: ProviderDocker, Network: "container:proxy"},
+			`place "lima-1": a Docker network's name starts with a letter or digit`},
+		{"two words", Place{Provider: ProviderDocker, Network: "runner jobs"},
+			`place "lima-1": a Docker network's name starts with a letter or digit`},
+		{"a leading dash", Place{Provider: ProviderDocker, Network: "-jobs"},
+			`place "lima-1": a Docker network's name starts with a letter or digit`},
+		{"the machine's own network", Place{Provider: ProviderDocker, Network: "host"},
+			`place "lima-1": a Docker place can't join Docker's "host" network`},
+		{"no network", Place{Provider: ProviderDocker, Network: "none"},
+			`place "lima-1": a Docker place can't join Docker's "none" network`},
+		{"a Docker network", Place{Provider: ProviderDocker, Network: "runner-jobs_1.lan"}, ""},
+	} {
+		cfg := initialSetup(t)
+		tc.p.ID, tc.p.Pools, tc.p.Cores, tc.p.MemoryMB = "lima-1", []string{"ru-linux"}, 2, 2048
+		cfg.Machines = []Machine{{Name: "lima", SSH: []string{"ci@lima"}, Places: []Place{tc.p}}}
+		err := cfg.Validate()
+		if tc.want == "" && err != nil {
+			t.Errorf("%s: refused: %v", tc.why, err)
+		}
+		if tc.want != "" && (err == nil || !strings.HasPrefix(err.Error(), tc.want)) {
 			t.Errorf("%s: validate said %v, want %q", tc.why, err, tc.want)
 		}
 	}
@@ -332,6 +530,29 @@ func TestAccountMXCRejectsForksImagesAndOtherPlatforms(t *testing.T) {
 		cfg.Defaults()
 		if err := cfg.Validate(); (err == nil) != tc.ok {
 			t.Fatalf("%+v: %v", tc, err)
+		}
+	}
+}
+
+// Intent (issue #91; README, "Setup file", holdWhileGitHubDown): the hold
+// while GitHub is down is off unless the setup turns it on, and a value that
+// is not true or false is refused rather than read as on.
+func TestHoldWhileGitHubDownIsOffByDefaultAndRefusesOtherValues(t *testing.T) {
+	stateDir, _ := json.Marshal(t.TempDir())
+	setup := func(field string) string {
+		return `{"stateDir":` + string(stateDir) + `,"github":{"repos":["octo-org/app"]},"pools":[{"label":"ru-linux"}],"machines":[]` + field + `}`
+	}
+	c, err := ParseConfig([]byte(setup("")))
+	if err != nil || c.HoldWhileGitHubDown {
+		t.Fatalf("a setup without the field reads hold %v (err %v), want off", c != nil && c.HoldWhileGitHubDown, err)
+	}
+	c, err = ParseConfig([]byte(setup(`,"holdWhileGitHubDown":true`)))
+	if err != nil || !c.HoldWhileGitHubDown {
+		t.Fatalf("true reads hold %v (err %v), want on", c != nil && c.HoldWhileGitHubDown, err)
+	}
+	for _, v := range []string{`"yes"`, `"true"`, `1`, `[true]`} {
+		if _, err := ParseConfig([]byte(setup(`,"holdWhileGitHubDown":` + v))); err == nil {
+			t.Errorf("holdWhileGitHubDown %s was accepted", v)
 		}
 	}
 }

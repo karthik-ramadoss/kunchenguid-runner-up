@@ -59,7 +59,14 @@ Running:
 On each machine (run by the coordinator):
   agent probe            show the machine's cores, memory and providers
   agent vms              list the macOS virtual machines running here
+  agent memory           show the memory free here and what its places use
+  agent disk             show the disk free where the places here write
+  agent vm-disks         show what each place's virtual machine here has written
+  agent check            show the latest check result here
+  agent record-check     run this machine's own check, from its timer, and
+                         keep the result: -- PROGRAM [ARG...]
   agent run|clean        run one job in a place, or clean up after one
+  agent attach           reconnect to a place's run after a dropped connection
   agent measure          run a tart guest's runner and sample its use
   agent service-version  show the version of the Windows service here
   agent update-service   hand the Windows service here a signed release
@@ -235,9 +242,11 @@ func updateProgram(cfg *config.Config, configPath string, w, errw io.Writer) int
 // status prints each place, the drains and the waiting jobs, for a person or
 // a check.
 func status(cfg *config.Config, w io.Writer) int {
-	svc := &coordinator.Service{Cfg: cfg, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	var st coordinator.SavedState
 	saved := config.ReadJSON(filepath.Join(cfg.StateDir, "state.json"), &st) == nil
+	// Restore machine readings and departed places, whose live runners still
+	// reserve room even though the setup no longer lists their places.
+	svc := coordinator.NewStatusService(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), st)
 	drains := coordinator.Drains(cfg)
 	drainedFor := map[string]string{}
 	for _, d := range slices.Backward(drains) {
@@ -250,18 +259,27 @@ func status(cfg *config.Config, w io.Writer) int {
 	for _, p := range cfg.Places() {
 		busy, why := svc.PlaceBusy(p)
 		if len(p.Pools) > 0 {
-			busy, why = svc.PlaceBusy(cfg.SizePlace(p, p.Pools[0]))
+			busy, why = svc.PlaceBusyFor(p, p.Pools[0])
 		}
 		if busy {
 			for _, pool := range p.Pools {
-				if occupied, _ := svc.PlaceBusy(cfg.SizePlace(p, pool)); !occupied {
+				if occupied, _ := svc.PlaceBusyFor(p, pool); !occupied {
 					busy, why = false, ""
 					break
 				}
 			}
 		}
+		pools, checkWhy := svc.CheckedPools(p)
+		checkResting, checkNarrowed := svc.CheckStatus(p)
 		state := "free"
-		if busy {
+		if checkWhy != "" {
+			state = "free, takes only " + strings.Join(pools, ", ") + " (" + checkNarrowed + ")"
+		}
+		// A machine that does not answer is not read, so its check says
+		// nothing new.
+		if _, down := st.Unreachable[p.Machine]; len(pools) == 0 && !why.Runs() && !down {
+			state = "resting (" + checkResting + ")"
+		} else if busy {
 			state = "busy (" + string(why) + ")"
 		} else if since, ok := st.Unreachable[p.Machine]; ok {
 			state = "resting (agent unreachable since " + since.Local().Format(time.RFC3339) + ")"
@@ -287,6 +305,12 @@ func status(cfg *config.Config, w io.Writer) int {
 			p.Cores, p.MemoryMB = sh.Cores, sh.MemoryMB
 		}
 		fmt.Fprintf(w, "place %s on %s (%s, %d cores, %d MB) %s%s\n", p.ID, p.Machine, p.Provider, p.Cores, p.MemoryMB, state, job)
+	}
+	if cfg.HoldWhileGitHubDown && svc.Outage.Down {
+		fmt.Fprintf(w, "hold: GitHub reports an outage (%s) since %s; no job is acquired and no runner registered; running jobs carry on\n",
+			strings.Join(svc.Outage.Components, ", "), svc.Outage.Since.Local().Format(time.RFC3339))
+	} else if cfg.HoldWhileGitHubDown && svc.Outage.Err != "" {
+		fmt.Fprintf(w, "hold: GitHub's status could not be read (%s); no start is held\n", svc.Outage.Err)
 	}
 	for _, d := range drains {
 		jobs := make([]string, len(d.Jobs))
@@ -314,6 +338,9 @@ func status(cfg *config.Config, w io.Writer) int {
 			}
 			fmt.Fprintf(w, "waiting %s %s %q since %s\n", j.Repo, j.Pool, j.Name, j.QueueTime.Local().Format(time.RFC3339))
 		}
+		for _, d := range st.DiskStopped {
+			fmt.Fprintln(w, d.Line())
+		}
 		for _, a := range st.Acquired {
 			fmt.Fprintf(w, "starting %s %s %q in %s\n", a.Job.Repo, a.Job.Pool, a.Job.Name, a.Place)
 		}
@@ -328,8 +355,14 @@ func checkConfig(cfg *config.Config, w io.Writer) int {
 		fmt.Fprintln(w, machineLine(m))
 	}
 	for _, p := range cfg.Pools {
+		if p.Repos != nil {
+			fmt.Fprintf(w, "pool %s serves only %s\n", p.Label, strings.Join(p.Repos, ", "))
+		}
 		if p.Cores > 0 {
 			fmt.Fprintf(w, "pool %s: each job reserves %d cores, %d MB; overrides place sizes\n", p.Label, p.Cores, p.MemoryMB)
+		}
+		if p.DiskMB > 0 {
+			fmt.Fprintf(w, "pool %s: each job starts only while %d MB of disk is free beside its machine's floor and what its running jobs need\n", p.Label, p.DiskMB)
 		}
 		if levels := cfg.PoolLevels(p.Label); len(levels) > 1 {
 			var tried []string
@@ -421,8 +454,24 @@ func machineLine(m config.Machine) string {
 		total.MemoryMB += p.MemoryMB
 	}
 	line := fmt.Sprintf("%s (%s): %s", m.Name, where, strings.Join(shares, ", "))
+	floor := ""
+	if m.MinAvailableMemoryMB > 0 {
+		floor = fmt.Sprintf("; a place starts only while %d MB stays free beside its places", m.MinAvailableMemoryMB)
+	}
+	if m.MinFreeDiskMB > 0 {
+		floor += fmt.Sprintf("; a place starts only while %d MB of disk is free", m.MinFreeDiskMB)
+	}
+	if m.StopBelowFreeDiskMB > 0 {
+		floor += fmt.Sprintf("; under %d MB, the job whose virtual machine wrote the most is stopped and its disk deleted", m.StopBelowFreeDiskMB)
+	}
+	if m.CheckMaxAgeSeconds > 0 {
+		floor += fmt.Sprintf("; its places take jobs while its check passes, from a result at most %d s old", m.CheckMaxAgeSeconds)
+	}
+	if m.StopWhenCheckFails {
+		floor += "; a failed check stops its running jobs"
+	}
 	if m.Cores == 0 && m.MemoryMB == 0 {
-		return line + "; nothing counted"
+		return line + "; nothing counted" + floor
 	}
 	b := m.Budget()
 	fit := "all at once"
@@ -440,7 +489,7 @@ func machineLine(m config.Machine) string {
 		counted = append(counted, fmt.Sprintf("%d of %d MB", b.MemoryMB, m.MemoryMB))
 	}
 	line += "; places may reserve " + strings.Join(counted, " and ")
-	return line + ", " + fit
+	return line + ", " + fit + floor
 }
 
 func countProvider(m config.Machine, provider string) int {

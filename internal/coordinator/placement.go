@@ -28,6 +28,15 @@ func (s *Service) Place(ctx context.Context) {
 	s.refreshRunWorkflows(ctx)
 	s.forgetClosedRuns(ctx)
 	s.refreshVMs(ctx)
+	// After the Macs' VMs, whose slow reading would age the checks past use,
+	// and before memory and disk, so a machine that does not answer rests
+	// before it is waited on for those.
+	s.refreshCheck(ctx)
+	s.endCheckFailed(ctx)
+	s.refreshMemory(ctx)
+	s.refreshDisk(ctx)
+	s.endLowDisk(ctx)
+	s.refreshOutage(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.askRestingLocked(ctx)
@@ -76,11 +85,12 @@ func (s *Service) assignLocked(ctx context.Context, v *snapshot, a plan.Assignme
 	if !ok || j.TakenBack && j.BorrowID == "" {
 		return false
 	}
-	if _, ok := s.sets[setKey(j.Target, j.Pool)]; !ok && j.BorrowID == "" {
+	if _, ok := s.sets[setKey(j.Target, j.Pool)]; j.BorrowID == "" && (!ok || s.startsHeldLocked(s.now())) {
+		// GitHub may have refused the start before this one in the plan.
 		return false
 	}
 	// A place given in the same plan as another may have to wait for it now.
-	if busy, _ := v.busy(p, true); busy {
+	if busy, _ := v.busy(p, true, a.Job.DiskMB); busy {
 		return false
 	}
 	busyLock, err := lock.Busy(filepath.Join(s.Cfg.PlaceDir(p.ID), "busy.lock"))
@@ -117,6 +127,11 @@ func (s *Service) assignLocked(ctx context.Context, v *snapshot, a plan.Assignme
 			delete(s.acquired, k)
 			s.waiting[k] = a.Job
 		}
+		if wait, ok := githubWait(err); ok {
+			s.Log.Warn("GitHub refused to acquire a job; jobs wait until it takes starts again", "repo", j.Repo,
+				"job", j.Name, "retry", wait.String(), "until", s.refuseStartsLocked(wait).Format(time.RFC3339), "err", err)
+			return false
+		}
 		s.Log.Error("acquire failed", "repo", j.Repo, "job", j.Name, "err", err)
 		return false
 	case errors.Is(err, errGone):
@@ -127,6 +142,17 @@ func (s *Service) assignLocked(ctx context.Context, v *snapshot, a plan.Assignme
 		s.Log.Info("job no longer available", "repo", j.Repo, "job", j.Name, "request", j.RequestID)
 		return true
 	case err != nil:
+		if wait, ok := githubWait(err); ok {
+			// GitHub refused to register the runner: no runner will take
+			// the job, so it waits again, in line from where it was.
+			if a, ok := s.acquired[k]; ok && ours() {
+				delete(s.acquired, k)
+				s.waiting[k] = a.Job
+			}
+			s.Log.Warn("GitHub refused a runner start; the job waits until GitHub takes starts again", "place", p.ID,
+				"repo", j.Repo, "job", j.Name, "retry", wait.String(), "until", s.refuseStartsLocked(wait).Format(time.RFC3339), "err", err)
+			return true
+		}
 		// GitHub gives back an acquired job no runner took.
 		s.Log.Error("could not start a runner; the place rests a minute", "place", p.ID, "repo", j.Repo, "job", j.Name, "err", err)
 		s.cooling[p.ID] = now.Add(time.Minute)
@@ -164,7 +190,10 @@ func (s *Service) start(ctx context.Context, cfg *config.Config, set SetClient, 
 	}
 	os.Remove(filepath.Join(cfg.PlaceDir(p.ID), "usage.json"))
 	run := PlaceRun{RunnerName: name, RunnerID: runnerID, Target: j.Target, Pool: j.Pool, Repo: j.Repo,
-		RequestID: j.RequestID, JobName: j.Name, LaunchedAt: at, Reservation: share(p)}
+		RequestID: j.RequestID, JobName: j.Name, LaunchedAt: at, Reservation: share(p), DiskMB: cfg.PoolDiskMB(j.Pool),
+		StopWhenCheckFails:  cfg.Machine(p.Machine).StopWhenCheckFails,
+		StopBelowFreeDiskMB: cfg.Machine(p.Machine).StopBelowFreeDiskMB,
+		Machine:             p.Machine, Provider: p.Provider}
 	if err := writePlaceRun(cfg, p.ID, run); err != nil {
 		return name, err
 	}

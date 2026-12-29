@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -103,6 +104,10 @@ type Config struct {
 	MaxJobSeconds     int `json:"maxJobSeconds,omitempty"`
 	TickSeconds       int `json:"tickSeconds,omitempty"`
 	LogKeepDays       int `json:"logKeepDays,omitempty"`
+	// HoldWhileGitHubDown (experimental) holds every start while GitHub's
+	// status page reports an outage of Actions or Git Operations
+	// (internal/coordinator/outage.go). Off by default.
+	HoldWhileGitHubDown bool `json:"holdWhileGitHubDown,omitempty"`
 	// Release, when set, is the runner-up release the coordinator runs and
 	// copies to every machine as its agent (internal/coordinator/program.go).
 	Release *Release `json:"release,omitempty"`
@@ -133,10 +138,10 @@ func (r *Release) ArchiveURL(name string) string {
 // GitHub names what the coordinator serves. The sign-in is the GitHub command
 // line's: `gh auth token` gives the coordinator its token.
 type GitHub struct {
-	// Repos get one scale set per pool each: owner/name. A personal account
+	// Repos get one scale set per pool that serves them: owner/name. A personal account
 	// has no organization-wide runners, so its repositories are listed here.
 	Repos []string `json:"repos,omitempty"`
-	// Orgs get one scale set per pool each, serving every repository the
+	// Orgs get one scale set per pool without repos each, serving every repository the
 	// runner group allows. The sign-in needs the admin:org scope.
 	Orgs []string `json:"orgs,omitempty"`
 	// RunnerGroup is the organization runner group the scale sets join;
@@ -154,6 +159,16 @@ type Pool struct {
 	// Leave both out to keep the place's size, for existing setups.
 	Cores    int `json:"cores,omitempty"`
 	MemoryMB int `json:"memoryMB,omitempty"`
+	// DiskMB, when set, is the free disk each job of the pool needs: a job
+	// starts only while its machine's agent reads as free at least the
+	// machine's free-disk floor, what its running jobs' pools need and this,
+	// added together. A running job holds it until it ends, whatever it has
+	// written meanwhile. Zero needs nothing beyond the floor.
+	DiskMB int `json:"diskMB,omitempty"`
+	// Repos, when set, are the only repositories the pool serves, each one of
+	// github.repos: no other repository, and no organization, gets a scale
+	// set for it (Config.Serves).
+	Repos []string `json:"repos,omitempty"`
 }
 
 // Size is the pool's configured reservation, or zero for a legacy pool.
@@ -181,6 +196,33 @@ type Machine struct {
 	// reserve at most Cores-RoomCores and MemoryMB-RoomMemoryMB.
 	RoomCores    int `json:"roomCores,omitempty"`
 	RoomMemoryMB int `json:"roomMemoryMB,omitempty"`
+	// MinAvailableMemoryMB, when set, is a floor on the machine's live free
+	// memory, kept for an owner whose own use changes: a place starts only
+	// while the memory its machine's agent reads free at that moment, plus
+	// what runner-up's own running places there use, leaves the floor beside
+	// every running place's share and the new job's. Zero reads nothing.
+	MinAvailableMemoryMB int `json:"minAvailableMemoryMB,omitempty"`
+	// MinFreeDiskMB, when set, is a floor on the machine's live free disk: a
+	// place starts only while its machine's agent reads at least this much
+	// free on every volume it checks (agent.Disk), beside the free disk its
+	// running jobs' pools and the new job's pool need (Pool.DiskMB). Places
+	// already running keep running and writing; the floor holds only new
+	// starts (StopBelowFreeDiskMB may stop one). Zero keeps no floor.
+	MinFreeDiskMB int `json:"minFreeDiskMB,omitempty"`
+	// StopBelowFreeDiskMB, when set, is a line under MinFreeDiskMB: once the
+	// machine's free disk reads below it, the coordinator stops the job whose
+	// virtual machine has written the most there, and its disk is deleted.
+	// Only jobs that started while a line was set are stopped, by the lower
+	// of that line and this one. Zero stops nothing.
+	StopBelowFreeDiskMB int `json:"stopBelowFreeDiskMB,omitempty"`
+	// CheckMaxAgeSeconds, when set, has the coordinator read the result of
+	// the machine's own check (agent record-check) and hold its places back
+	// while the check fails. A result older than this counts as failed. Zero
+	// reads nothing.
+	CheckMaxAgeSeconds int `json:"checkMaxAgeSeconds,omitempty"`
+	// StopWhenCheckFails also ends the jobs the machine is running when its
+	// check fails: only jobs that started while this was set.
+	StopWhenCheckFails bool `json:"stopWhenCheckFails,omitempty"`
 	// Priority is the level its places take unless a place sets its own:
 	// 0, the default, is tried first (Place.Level).
 	Priority int     `json:"priority,omitempty"`
@@ -219,6 +261,9 @@ type Place struct {
 	// Guest is the system a Hyper-V place's images run: GuestLinux when
 	// empty, or GuestWindows.
 	Guest string `json:"guest,omitempty"`
+	// Network is the Docker network a Docker place's containers join (docker
+	// run --network); Docker's default bridge when empty.
+	Network string `json:"network,omitempty"`
 	// ToolCache is the runner's tool cache (RUNNER_TOOL_CACHE), where
 	// actions such as setup-node keep the tools they download. A host place
 	// keeps it between jobs, in its folder under the agent's when empty, so
@@ -314,6 +359,10 @@ func DefaultConfigPath() string {
 // winAbs matches a full Windows path on a drive.
 var winAbs = regexp.MustCompile(`^[A-Za-z]:\\[^\\]`)
 
+// dockerNetworkName is a name Docker accepts for a network; it also keeps
+// docker's other --network forms, such as container:<name>, out.
+var dockerNetworkName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
 // MaxPlaceID keeps a place's id short enough for the names Windows gives
 // what it makes for the place.
 const MaxPlaceID = 40
@@ -357,6 +406,9 @@ func ParseConfig(b []byte) (*Config, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
 		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("unexpected data after the setup object")
 	}
 	c.Defaults()
 	if err := c.Validate(); err != nil {
@@ -442,7 +494,23 @@ func (c *Config) Validate() error {
 		if p.Cores < 0 || p.MemoryMB < 0 || (p.Cores == 0) != (p.MemoryMB == 0) {
 			return fmt.Errorf("pool %q: set positive cores and memoryMB together, or leave both out", p.Label)
 		}
+		if p.DiskMB < 0 {
+			return fmt.Errorf("pool %q: diskMB must not be negative", p.Label)
+		}
+		if p.Repos != nil && len(p.Repos) == 0 {
+			return fmt.Errorf("pool %q: repos lists no repository; name some, or leave it out", p.Label)
+		}
+		for i, r := range p.Repos {
+			if !slices.Contains(c.GitHub.Repos, r) || slices.Contains(p.Repos[:i], r) {
+				return fmt.Errorf("pool %q: repos names %q, which must be one of github.repos, listed once", p.Label, r)
+			}
+		}
 		labels[p.Label] = true
+	}
+	for _, t := range c.Targets() {
+		if !slices.ContainsFunc(c.Pools, func(p Pool) bool { return c.Serves(t, p.Label) }) {
+			return fmt.Errorf("no pool serves %q: every pool's repos leaves it out", t)
+		}
 	}
 	machines := map[string]bool{}
 	ids := map[string]bool{}
@@ -460,6 +528,40 @@ func (c *Config) Validate() error {
 		}
 		if m.Priority < 0 {
 			return fmt.Errorf("machine %q: priority must be a whole number from 0", m.Name)
+		}
+		if m.MinAvailableMemoryMB < 0 {
+			return fmt.Errorf("machine %q: minAvailableMemoryMB must not be negative", m.Name)
+		}
+		if m.MinAvailableMemoryMB > 0 && m.OS == "windows" {
+			return fmt.Errorf("machine %q: minAvailableMemoryMB is read only on Linux and macOS machines", m.Name)
+		}
+		if m.MinFreeDiskMB < 0 {
+			return fmt.Errorf("machine %q: minFreeDiskMB must not be negative", m.Name)
+		}
+		if m.MinFreeDiskMB > 0 && m.OS == "windows" {
+			return fmt.Errorf("machine %q: minFreeDiskMB is read only on Linux and macOS machines", m.Name)
+		}
+		if m.StopBelowFreeDiskMB < 0 {
+			return fmt.Errorf("machine %q: stopBelowFreeDiskMB must not be negative", m.Name)
+		}
+		// A job started at the line would be stopped at once.
+		if m.StopBelowFreeDiskMB > 0 && m.StopBelowFreeDiskMB >= m.MinFreeDiskMB {
+			return fmt.Errorf("machine %q: stopBelowFreeDiskMB must be under its minFreeDiskMB, which keeps jobs from starting near the line", m.Name)
+		}
+		if m.StopBelowFreeDiskMB > 0 && !slices.ContainsFunc(m.Places, Place.VMDisk) {
+			return fmt.Errorf("machine %q: stopBelowFreeDiskMB stops only jobs in tart and kvm places, and it has none", m.Name)
+		}
+		if m.CheckMaxAgeSeconds < 0 {
+			return fmt.Errorf("machine %q: checkMaxAgeSeconds must not be negative", m.Name)
+		}
+		if m.CheckMaxAgeSeconds > 0 && m.OS == "windows" {
+			return fmt.Errorf("machine %q: checkMaxAgeSeconds is read only on Linux and macOS machines", m.Name)
+		}
+		if m.StopWhenCheckFails && m.CheckMaxAgeSeconds == 0 {
+			return fmt.Errorf("machine %q: stopWhenCheckFails needs checkMaxAgeSeconds, or no check is read", m.Name)
+		}
+		if m.MinAvailableMemoryMB > 0 && m.MemoryMB > 0 && m.MinAvailableMemoryMB >= m.MemoryMB {
+			return fmt.Errorf("machine %q: minAvailableMemoryMB must leave its places some of its memoryMB", m.Name)
 		}
 		if m.OS != "" && m.OS != "windows" {
 			return fmt.Errorf("machine %q: os must be windows or left out", m.Name)
@@ -517,12 +619,18 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("place %q: it needs cores and memoryMB", p.ID)
 			}
 			for _, label := range p.Pools {
+				if c.PoolDiskMB(label) > 0 && m.Windows() {
+					return fmt.Errorf("place %q, pool %q: the pool's diskMB is read only on Linux and macOS machines", p.ID, label)
+				}
 				sized := c.SizePlace(p, label)
 				if b.Cores > 0 && sized.Cores > b.Cores {
 					return fmt.Errorf("place %q, pool %q: its %d cores never fit its machine's %d, less the owner's room", p.ID, label, sized.Cores, b.Cores)
 				}
 				if b.MemoryMB > 0 && sized.MemoryMB > b.MemoryMB {
 					return fmt.Errorf("place %q, pool %q: its %d MB never fit its machine's %d MB, less the owner's room", p.ID, label, sized.MemoryMB, b.MemoryMB)
+				}
+				if floor := m.MinAvailableMemoryMB; floor > 0 && m.MemoryMB > 0 && floor+sized.MemoryMB > m.MemoryMB {
+					return fmt.Errorf("place %q, pool %q: its %d MB never fit beside its machine's free-memory floor of %d MB in its %d MB", p.ID, label, sized.MemoryMB, floor, m.MemoryMB)
 				}
 			}
 			if err := checkImage(p.Provider, p.Image); err != nil {
@@ -554,6 +662,18 @@ func (c *Config) Validate() error {
 				if p.Guest != GuestLinux && p.Guest != GuestWindows {
 					return fmt.Errorf("place %q: guest must be %s or %s", p.ID, GuestLinux, GuestWindows)
 				}
+			}
+			if p.Network != "" && p.Provider != ProviderDocker {
+				return fmt.Errorf("place %q: only a Docker place joins a Docker network", p.ID)
+			}
+			if p.Network != "" && !dockerNetworkName.MatchString(p.Network) {
+				return fmt.Errorf("place %q: a Docker network's name starts with a letter or digit and has only letters, digits, _, . and -", p.ID)
+			}
+			// host would give a job the machine's own network, which this
+			// setting exists to keep it off; none leaves the runner unable to
+			// reach GitHub.
+			if p.Network == "host" || p.Network == "none" {
+				return fmt.Errorf("place %q: a Docker place can't join Docker's %q network: name one created for its jobs", p.ID, p.Network)
 			}
 			if p.ToolCache != "" {
 				if p.Provider != ProviderHost && p.Provider != ProviderTart {
@@ -682,8 +802,19 @@ func checkLabel(l string) error {
 	return nil
 }
 
+// Serves says whether pool label has a scale set for target, a repository or
+// organization.
+func (c *Config) Serves(target, label string) bool {
+	for _, p := range c.Pools {
+		if p.Label == label {
+			return p.Repos == nil || slices.Contains(p.Repos, target)
+		}
+	}
+	return false
+}
+
 // Targets are the repositories and organizations, each with one scale set per
-// pool.
+// pool that serves it.
 func (c *Config) Targets() []string {
 	return append(append([]string{}, c.GitHub.Repos...), c.GitHub.Orgs...)
 }
@@ -704,6 +835,35 @@ func (c *Config) PoolSize(label string) Share {
 		}
 	}
 	return Share{}
+}
+
+// VMDisk says whether the place runs its jobs in a virtual machine whose
+// disk the agent makes, measures and deletes.
+func (p Place) VMDisk() bool { return p.Provider == ProviderTart || p.Provider == ProviderKVM }
+
+// PoolDiskMB is the free disk every job in label needs, or zero.
+func (c *Config) PoolDiskMB(label string) int {
+	for _, p := range c.Pools {
+		if p.Label == label {
+			return p.DiskMB
+		}
+	}
+	return 0
+}
+
+// CountsDisk says whether the setup has machine m's free disk hold its places
+// back: it keeps a free-disk floor, or one of its places serves a pool that
+// needs free disk.
+func (c *Config) CountsDisk(m Machine) bool {
+	if m.MinFreeDiskMB > 0 {
+		return true
+	}
+	for _, p := range m.Places {
+		if slices.ContainsFunc(p.Pools, func(l string) bool { return c.PoolDiskMB(l) > 0 }) {
+			return true
+		}
+	}
+	return false
 }
 
 // SizePlace keeps the place's identity and provider but applies the job kind's

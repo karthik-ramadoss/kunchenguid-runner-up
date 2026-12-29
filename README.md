@@ -49,7 +49,10 @@ place's machine over SSH.
   fails to start rests a while too (see
   [When a place fails to start](#when-a-place-fails-to-start)).
 - **Sign-in.** The coordinator uses the GitHub command line's sign-in. It
-  stores no token: it asks `gh auth token` each time it opens a session.
+  stores no token: it asks `gh auth token` each time it opens a session,
+  each time it signs in to GitHub again, about hourly, and each time it reads
+  from GitHub, so a token gh renews, such as a GitHub App installation token,
+  takes effect without a restart.
 
 ## Quick start
 
@@ -186,9 +189,10 @@ The agent needs none of these, so machines may run Windows.
 | --- | --- |
 | **setup** | the setup file: a JSON file naming the repositories, pools, machines and places to serve. `init` and `machine add` write it, and you may edit it (see [Setup file](#setup-file)) |
 | **place** | where one job runs at a time on a machine: a Docker or rootless Podman container, a KVM, tart or Hyper-V virtual machine, an Apple container guest, a Windows account, or the machine itself (a host place). Each job gets a fresh one, except on a host place |
-| **pool** | a label jobs ask for in `runs-on`. Each place serves one or more pools, and a pool may set the cores and memory each of its jobs reserves |
+| **pool** | a label jobs ask for in `runs-on`. Each place serves one or more pools, and a pool may set the cores and memory each of its jobs reserves. A pool may also [serve only some repositories](#pools-for-some-repositories) |
 | **room** | cores and memory set aside. A machine keeps room for its owner (1 core and 1024 MB by default), and the first-ranked job waiting only for cores or memory keeps room on one machine until it fits |
-| **rest** | a machine whose agent cannot be reached rests: its places take no job until the agent answers again (see [When a machine is down](#when-a-machine-is-down)). A place whose runner fails to start rests for a while (see [When a place fails to start](#when-a-place-fails-to-start)) |
+| **rest** | a machine whose agent cannot be reached rests: its places take no job until the agent answers again (see [When a machine is down](#when-a-machine-is-down)). A place whose runner fails to start rests for a while (see [When a place fails to start](#when-a-place-fails-to-start)). So does a machine whose check fails |
+| **check** | a program of your own that a machine runs on its own timer to say whether it may take jobs, and which pools (see [Machine check](#machine-check)) |
 | **borrow** | reserving a tart place on a Mac for a command of your own for a while, instead of a job (see [Borrowing a virtual Mac](#borrowing-a-virtual-mac)) |
 | **drain** | pausing named places until named jobs have run there with nothing else running (see [Draining places](#draining-places)) |
 
@@ -214,10 +218,11 @@ runner-up is young. Read this before you trust it with your jobs.
 - **Order rules** are proven by tests that replay GitHub's recorded scale set
   messages. Within one pool of one repository GitHub picks which job a runner
   takes, so the order there is only close (see [Order rules](#order-rules)).
-- **Experimental:** Podman places, Hyper-V places, Apple container places, Windows account
-  places, [borrowing a virtual Mac](#borrowing-a-virtual-mac) and
-  [draining places](#draining-places). They may still change between
-  releases.
+- **Experimental:** Hyper-V places, Apple container places, Windows account
+  places, [borrowing a virtual Mac](#borrowing-a-virtual-mac),
+  [draining places](#draining-places) and
+  [holding starts while GitHub is down](#holding-starts-while-github-is-down).
+  They may still change between releases.
 
 ## Install
 
@@ -551,8 +556,26 @@ picks them up again.
 
 ssh to a machine gives up after ten seconds without an answer
 (`ConnectTimeout=10`), unless the machine's own `ssh` options set
-`ConnectTimeout`. When a place's runner cannot reach its machine's agent,
-because SSH was refused, timed out or dropped, the machine rests. Its places
+`ConnectTimeout`.
+
+A job outlives a dropped connection. When SSH to a running place drops, as
+when the network between the coordinator and the machine goes down, or the
+machine's SSH server closes a connection whose keepalive went unanswered,
+the agent keeps the place and its job running and holds the runner's output.
+The place's runner keeps the place busy and tries to reconnect to the agent
+every few seconds, for as long as the drop lasts. Once it is back, it gets
+the held output and follows the job to its end; a job that ended during the
+drop keeps its result on the machine for ten minutes for it to collect.
+Until then, only GitHub saying the job finished frees the place: the
+coordinator stops the place's runner, as
+[When GitHub closes a job](#when-github-closes-a-job) says, and the next run
+of the same place stops whatever is left there. A machine that restarts
+loses its places' jobs all the same.
+
+When a place's runner cannot reach its machine's agent, because SSH was
+refused or timed out, or is stopped while the machine is out of reach, the
+machine rests. So does a machine whose [check](#machine-check) cannot be read
+because it does not answer. A resting machine's places
 take no job, so the coordinator acquires no job and registers no runner for
 them, and the job the runner was started for goes to another place, in line
 from where it was. Once a minute the coordinator asks the machine's agent its
@@ -605,7 +628,83 @@ minutes after the finish, and the place frees. GitHub gives a one-job runner
 no second job and takes nothing more from it for the finished one, so
 stopping it loses nothing.
 
+### When GitHub refuses a start
+
+GitHub refuses to hand out a job or register a runner while the sign-in has
+used up its API allowance, or makes requests too fast, and names how long to
+wait. Every scale set signs in the same way, so until that time the
+coordinator acquires no job and registers no runner for any of them. The job
+whose start GitHub refused waits again, in line from where it was, and no
+place rests for it. Once the time passes, the next placement starts it. The
+wait is at least a minute and at most an hour. Borrows call no GitHub and are
+not held.
+
+### When GitHub refuses a run read
+
+The coordinator reads a waiting job's workflow run for the `workflow:` [order
+rules](#order-rules), and to learn whether [GitHub closed
+it](#when-github-closes-a-job). It tries REST first. GitHub counts REST run
+reads in an hourly allowance of their own, which everything else that uses the
+sign-in spends too and `gh api rate_limit` does not show. When GitHub refuses
+one for its rate limit, the coordinator sends no more REST run reads until the
+time GitHub names, at least a minute and at most an hour later. Until then it
+reads the same facts from GitHub's GraphQL API, which has its own allowance,
+and logs `GitHub refuses run reads for its rate limit` once for that REST
+refusal. GraphQL reads the run's status from its check suite; a sign-in without
+permission to read check suites can still read the workflow file, but not
+whether the run is closed. If GitHub refuses GraphQL for a rate limit too, the
+coordinator waits for its named time, also bounded to a minute through an hour.
+While it can read neither, a job is ordered by its own workflow file and jobs
+of closed runs keep waiting, as after any failed read. Any other refusal, such as for a missing
+permission, is a failed read and changes nothing about the next one.
+
+### Holding starts while GitHub is down
+
+> **Experimental.** The hold may change between releases (see
+> [Status](#status)).
+
+While GitHub is down, a job that starts fails at its first `git clone`, and
+its repository's workflow shows a failure that is not the job's. Set
+`holdWhileGitHubDown` to `true` and the coordinator holds starts instead. It is
+off by default.
+
+Once a minute the coordinator reads GitHub's public status page,
+`https://www.githubstatus.com/api/v2/components.json`, with no sign-in. While
+**Actions** or **Git Operations** reads `partial_outage` or `major_outage`, it
+acquires no job and registers no runner, as while [GitHub refuses a
+start](#when-github-refuses-a-start): the jobs wait at GitHub, and no place
+rests. Running jobs and borrows carry on. It logs `GitHub reports an outage`
+when the hold starts and `the hold for GitHub's outage ends` when it ends, and
+`runner-up status` shows `hold: GitHub reports an outage` with the components
+and the time the coordinator first read it. The next placement after the page
+reads healthy starts the waiting jobs.
+
+A reading that fails, because the page is down, answers an error or names
+neither component, holds nothing. The coordinator logs `could not read GitHub's
+status`, once while it fails the same way, and `runner-up status` says so. A
+hold that is on ends at the first failed reading.
+
+### When GitHub cannot find a repository
+
+A repository or organization that was renamed, moved or deleted answers not
+found to each of its sessions, and every try uses the sign-in's allowance,
+which every session and API read shares. So each not-found answer in a row
+doubles the pause before the next try, from 30 seconds to 16 minutes, and
+after the seventh, about half an hour in, the coordinator logs `GitHub cannot
+find this repository or organization; its session stops` and stops trying.
+The next applied setup change, such as one that names the new name, or a
+coordinator restart, tries it again. A session that opens ends the count.
+
 ## Setup file
+
+To use a wrapper for GitHub sign-in, set `github.gh` to its name or path.
+`runner-up init --gh PROGRAM` saves that choice. The default is `gh`.
+Runner-up runs `PROGRAM auth token --hostname github.com` whenever it needs
+a token: `init` for its sign-in and repository checks, and the coordinator
+each time it opens a session, signs in again, or reads from GitHub, such as
+a pull request's labels or a run's workflow or status. The wrapper must
+print only the token to standard output and exit with a nonzero status on
+failure.
 
 Besides what `init` and `machine add` write, you can set:
 
@@ -613,10 +712,11 @@ Besides what `init` and `machine add` write, you can set:
 | --- | --- | --- |
 | `order` | `["waited:60m", "shortest"]` | the [order rules](#order-rules) |
 | `allowForkPullRequests` | `false` | let jobs from forks' pull requests run |
+| `holdWhileGitHubDown` | `false` | experimental: hold every start while GitHub's status page reports an outage of Actions or Git Operations: see [Holding starts while GitHub is down](#holding-starts-while-github-is-down) |
 | `startTimeoutSeconds` | 600 | how long a runner may wait for its job. Then the coordinator removes the runner from its scale set and stops it; a runner GitHub says is running a job keeps it |
 | `bootTimeoutSeconds` | 300 | how long a KVM, tart or Hyper-V place may take to boot |
 | `guestCheckSeconds` | 30 | how often a tart place checks its clone has not restarted |
-| `maxJobSeconds` | 21600 | the longest a job may run |
+| `maxJobSeconds` | 21600 | the longest a job may run. The place runner stops a job that runs longer, and the coordinator logs `job stopped at the configured time limit` with the job and, when known, its workflow run ID |
 | `logKeepDays` | 30 | how long place logs are kept |
 | `release` | none | the runner-up the coordinator and its machines run: see [Updating runner-up](#updating-runner-up) |
 
@@ -626,6 +726,13 @@ pool reserves that size, whichever place runs it. It replaces the place's
 `cores` and `memoryMB`, including the container or VM limits. A pool without a
 size keeps the place's existing size. `check-config` rejects partial sizes
 and sizes that never fit a machine serving the pool, after its owner's room.
+A pool may also set `diskMB`, the free disk each of its jobs needs: see
+[Free-disk floor](#free-disk-floor). A machine
+may also keep a [free-memory floor](#free-memory-floor) for its owner, and a
+[free-disk floor](#free-disk-floor), stop a job under its
+[free-disk stop line](#free-disk-stop-line), and take jobs only while its own
+[check](#machine-check) passes. A pool may
+[serve only some repositories](#pools-for-some-repositories).
 
 A host job is not held to its reservation by the operating system. Jobs receive
 `RUNNER_UP_CORES` and `RUNNER_UP_MEMORY_MB`; use them to set worker counts and
@@ -645,6 +752,7 @@ Each place may also set:
 | `workFolder` | `_work` | where the runner keeps its jobs' work, relative to the runner's folder or absolute; GitHub's Ubuntu runners use `/home/runner/work` |
 | `toolCache` | see meaning | the runner's tool cache (`RUNNER_TOOL_CACHE`). A host place keeps it between jobs, in its folder under the agent's by default, so a tool such as `setup-node`'s Node is downloaded once. For a tart place, a folder inside the clone that the image was set up with; by default the runner's own, which every job starts without |
 | `poolImages` | none | another image for some of the place's pools, by pool label. A job of a named pool runs on that image, any other job on `image` |
+| `network` | Docker's default bridge | the Docker network a Docker place's containers join (`docker run --network`); create it on the machine first. Docker's `host` and `none` networks are refused. See [Trade-offs](#trade-offs) for keeping jobs off your local network |
 | `priority` | its machine's | the place's [priority level](#priority-levels) |
 | `guest` | `linux` | the system a Hyper-V place's disks run: `linux`, or `windows` for a Windows disk (see [What you need](#what-you-need)) |
 
@@ -660,6 +768,327 @@ A `linux-2604` job boots `resolute.vhdx`, and a `linux` job boots
 `noble.vhdx`. Either way it is one place; its pool's size, or the place's
 fallback size when the pool has none, counts against its machine's budget.
 
+### Free-memory floor
+
+A machine that is also someone's daily computer may set
+`minAvailableMemoryMB`: a floor on its live free memory, kept for an owner
+whose own use changes through the day, where `roomMemoryMB` is fixed. Before a
+place there starts, the coordinator asks the machine's agent how much memory
+is free right now (`runner-up agent memory`), and starts the place only while
+
+```
+available + what its running places use >= minAvailableMemoryMB + what its running places reserve + the job's memoryMB
+```
+
+- **Available** is `MemAvailable` on Linux, the memory new work can take
+  without swapping. On macOS it is the Mac's memory less what it has in use
+  as Activity Monitor counts it (app memory, wired and compressed).
+- **What its running places use** counts as free, since it is runner-up's,
+  not the owner's, so a running job does not hold the next one back twice.
+  Each place counts at most its reservation, and only a reading taken after
+  its job started. The agent reads a KVM place's QEMU on Linux; any other
+  place counts as using nothing, so its whole reservation stays held.
+- **Below the floor** the place counts as busy: the job waits at GitHub
+  holding nothing, as it does for cores or memory, and the first-ranked job
+  keeps room on one machine. `runner-up status` shows the place as, for
+  example, `busy (free memory 2048 MB, under the floor 4096 MB + 8192 MB for
+  this job)`, and a job that waits a minute logs the same reason.
+- **A reading that fails**, such as from an agent older than this setting,
+  keeps the machine's places waiting until one succeeds, and is logged. So
+  does a reading more than half a minute old, such as of a machine whose
+  places were all busy when it was last read.
+
+The coordinator reads a machine with a floor at most every 10 seconds, and
+only while one of its places is free and the machine does not rest. The floor
+is not set by default, is read only on Linux and macOS machines, and must
+leave every place's size within the machine's `memoryMB`. It only holds a
+place back: it never changes a size, and a job that has started runs on
+whatever the owner's use does next. For example, a workstation with two
+KVM places of 8 GB keeps 4 GB free for its owner with, beside its `places`:
+
+```json
+{"name": "desk", "ssh": ["ci@desk"], "cores": 16, "memoryMB": 32768, "roomCores": 4, "roomMemoryMB": 16384,
+ "minAvailableMemoryMB": 4096}
+```
+
+### Free-disk floor
+
+A machine may set `minFreeDiskMB`: a floor on its live free disk, so no job
+starts on a machine whose disk is nearly full. A VM clone or a job's work
+folder that runs out of room fails, often in a way that does not name the
+disk, and the machine's owner runs out with it. A pool whose jobs write a lot
+may also set `diskMB`, the free disk each of its jobs needs while it runs. The
+coordinator reads the machine's free disk through its agent (`runner-up agent
+disk`), and starts a place only while its latest fresh reading says
+
+```
+free disk >= minFreeDiskMB + what its running places reserve + the job's diskMB
+```
+
+- **Free disk** is what `df` shows available, the space an ordinary process
+  may still write. The agent reads the volume holding its state folder and,
+  on a Mac, Tart's home (`TART_HOME`, or `~/.tart`), where a tart place's
+  clone grows, and uses the least free space among them. A folder that does
+  not exist yet is read at its nearest existing parent. Other volumes, such
+  as separate Docker storage or an absolute `workFolder` on another volume,
+  are not checked. On macOS the reading leaves out purgeable space the
+  system has not yet freed.
+- **What its running places reserve** is the `diskMB` of each running job's
+  pool, as it was when the job started, held whole until the job ends. The
+  agent reads the volume, not what each job has written so far, so a job's
+  own writes count twice while it runs: a second large job may wait even
+  after the first has written most of its need. A job whose pool sets no
+  `diskMB` needs nothing beyond the floor.
+- **Below what a job needs** the place counts as busy for it: the job waits
+  at GitHub holding nothing, and the first-ranked such job keeps room on one
+  machine, as it does for cores and memory: jobs behind it start there only
+  in the free disk left beyond its need, so they do not take the space it
+  waits for. `runner-up status` shows a place as busy when no job of its
+  pools fits, for example `busy (free disk 11800 MB at /Users/ci/.tart,
+  under the floor 40960 MB)` or `busy (free disk 30000 MB at
+  /Users/ci/.tart, under the floor 14336 MB + 12288 MB its places reserve +
+  20480 MB for this job)`. The coordinator logs when the machine falls under
+  its floor and when it is back over, and a job that waits a minute logs the
+  same reason.
+- **A reading that fails**, such as from an agent older than this setting,
+  keeps the machine's places waiting until one succeeds, and the failure is
+  logged. A reading more than half a minute old also keeps places waiting.
+
+The floor and a pool's need hold only new starts: a job that has started
+keeps writing whatever the disk does next, including what other programs on
+the machine write, unless the machine sets a
+[stop line](#free-disk-stop-line). Set a pool's `diskMB` to what its job draws from the
+machine's free disk, read while it runs, with room to spare, and the floor
+to what the machine's owner and the jobs without one need. A `diskMB` more
+than the machine can ever free keeps that pool's jobs waiting, and, while one
+is first in line, the machine's other jobs too. The coordinator reads the
+machine on the [free-memory floor's cadence](#free-memory-floor), while one
+of its places is free and the machine does not rest; the
+[stop line](#free-disk-stop-line) also reads it while covered jobs run. A
+machine is read only when it sets a floor, one of its places serves a pool with
+`diskMB`, or a job running on it still holds the need it started with, and
+only on Linux and macOS: `check-config` rejects both settings on a Windows
+machine. For example, a Mac keeps 14 GB free for its owner with, beside its
+`places`:
+
+```json
+{"name": "mac", "cores": 14, "memoryMB": 65536, "minFreeDiskMB": 14336}
+```
+
+and its release signing job and installer build, which draw about 12 GB and
+20 GB, say so in `pools`:
+
+```json
+{"label": "mac-release-sign", "diskMB": 12288}, {"label": "mac-release-build", "diskMB": 20480}
+```
+
+The two start together only while 46 GB is free. With 40 GB free, the first
+in line starts and the other waits for it to end.
+
+### Free-disk stop line
+
+A machine may also set `stopBelowFreeDiskMB`, a line under its
+`minFreeDiskMB`: once its free disk reads below the line, the coordinator
+stops one running job to save the machine. It costs that job's work, so it is
+off unless you set it. Without it, a job that writes more than expected fills
+the disk, which can fail every job on the machine and the programs of its
+owner.
+
+- **While a job the line covers runs**, the coordinator reads the machine's
+  free disk about every 10 seconds, or at every pass of the coordinator when
+  `tickSeconds` is longer, even while all its places are busy or the machine
+  [rests](#when-a-machine-is-down). A resting machine gets 3 seconds to answer,
+  and its answer does not end the rest.
+- **The job it stops** is the covered one whose virtual machine has written
+  the most on a volume below its line, so stopping it gives the most space
+  back there. The agent then deletes that machine with its disk, as after
+  every job. `runner-up agent vm-disks` on
+  the machine prints what each has written: on a Mac, the space the clone
+  holds alone, without what it still shares with its image.
+- **One at a time.** The next job is stopped only if a reading taken after
+  the first one's disk is known gone is still below the line: the agent no
+  longer lists it, or a later job has started in a new VM in that place on
+  the same machine with the same provider. Until then, no other job is
+  stopped, and the coordinator retries cleanup unless a live run holds the
+  place there. Retries continue even after the last covered job ends or the
+  line is removed; with no covered job, they run about once a minute while
+  the machine does not [rest](#when-a-machine-is-down).
+- **The lost job** fails at GitHub, and runner-up does not rerun it. The
+  coordinator logs `job stopped for free disk; run it again`, and `runner-up
+  status` lists the job with the free disk, what it had written and, once
+  GitHub has identified its workflow run, the command that runs it again,
+  such as `gh run rerun 39372831799 --failed --repo octo-org/app`, until a
+  runner starts it again or for `logKeepDays`.
+  GitHub takes a rerun once the whole workflow run has ended. A runner still
+  waiting for its job is removed from GitHub first, and its job waits in line
+  again.
+- **A job keeps the line it started under.** Setting or raising the line
+  affects only jobs that start later. Lowering or removing it spares running
+  jobs too.
+
+The line covers jobs in `tart` and `kvm` places, whose disks the agent can
+measure and delete. Jobs in other places and [borrows](#borrowing-a-virtual-mac)
+are never stopped for it. It does not stop other programs from filling the
+disk: when no covered job is left to stop, the coordinator logs that and stops
+nothing. A reading that fails, such as from an agent older than this setting,
+also stops nothing.
+
+`check-config` rejects a line that is not under `minFreeDiskMB`, and one on a
+machine with no `tart` or `kvm` place. Leave enough under the line for what
+jobs write in the 10 seconds between readings and while the machine is
+stopped. For example, a Mac that starts jobs only above 14 GB free, and stops
+one under 5 GB:
+
+```json
+{"name": "mac", "cores": 14, "memoryMB": 65536, "minFreeDiskMB": 14336, "stopBelowFreeDiskMB": 5120}
+```
+
+### Machine check
+
+Some rules only a machine can judge for itself: whether it is on mains power,
+whether a service its jobs need still answers, whether its owner is using it.
+A check is a program of your own that the machine runs on its own timer. The
+coordinator reads the latest result and holds the machine's places back while
+it fails.
+
+On the machine, `agent record-check` runs the program and keeps a dated
+result:
+
+```sh
+runner-up agent record-check [--timeout 1m] -- PROGRAM [ARG...]
+```
+
+- **Pass or fail** is the program's exit status: 0 passes.
+- **The reason** is the first line it prints to standard output, or to
+  standard error when it fails and printed none.
+- **A narrower pool list** is a line `pools: NAME, NAME`: the machine takes
+  only those of its places' pools. `pools:` alone takes none.
+  Only the first 64 KB of output is read, so print this line before anything
+  long.
+- **A check that runs past `--timeout`** fails. Give each probe inside it its
+  own time limit too, so one hung service narrows the list instead of failing
+  the whole machine.
+
+This check for a Mac drops only the simulator pool when the simulator service
+hangs:
+
+```sh
+#!/bin/sh
+if ! perl -e 'alarm 20; exec @ARGV' xcrun simctl list >/dev/null 2>&1; then
+  echo "pools: mac-build"
+  echo "the simulator service does not answer"
+fi
+```
+
+`record-check` exits 0 once it has kept a result, pass or fail. Run it from a
+timer as the user the coordinator signs in as, with the same
+`XDG_STATE_HOME` if you set one, so the agent reads what the timer wrote. On a
+Mac, a launchd agent in `~/Library/LaunchAgents/dev.runner-up.check.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.runner-up.check</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/ci/.local/bin/runner-up</string>
+    <string>agent</string>
+    <string>record-check</string>
+    <string>--</string>
+    <string>/Users/ci/bin/runner-check</string>
+  </array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+```
+
+Load it with `launchctl bootstrap "gui/$(id -u)"
+~/Library/LaunchAgents/dev.runner-up.check.plist`. A LaunchAgent runs only while
+its user has a login session. On a Mac you reach only over SSH, put the same
+file in `/Library/LaunchDaemons`, add `<key>UserName</key><string>ci</string>`,
+and load it with `sudo launchctl bootstrap system
+/Library/LaunchDaemons/dev.runner-up.check.plist`.
+
+On Linux, a systemd timer (`systemctl --user enable --now
+runner-up-check.timer`, with lingering on so it runs while nobody is signed
+in):
+
+```ini
+# ~/.config/systemd/user/runner-up-check.service
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/runner-up agent record-check -- %h/bin/runner-check
+
+# ~/.config/systemd/user/runner-up-check.timer
+[Timer]
+OnStartupSec=10s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+```
+
+Then tell the setup how old a result may be, beside the machine's `places`:
+
+```json
+{"name": "mac", "checkMaxAgeSeconds": 300}
+```
+
+The coordinator reads the result through the agent (`runner-up agent check`)
+on the [free-memory floor's cadence](#free-memory-floor). The read returns at
+once, whatever the check is doing, so set `checkMaxAgeSeconds` to a few of
+the timer's intervals.
+
+- **A failed check rests the machine.** Its places take no job, and
+  `runner-up status` shows them as, for example, `resting (check failed: on
+  battery)`. The coordinator logs each change, and a job that waits a minute
+  logs the same reason.
+- **A result older than `checkMaxAgeSeconds` counts as failed**, as does a
+  machine with no result yet, so a timer that stopped does not leave the
+  machine taking jobs. A machine that just woke from sleep rests until its
+  timer runs again.
+- **A narrower list** keeps the machine's other pools. Status shows, for
+  example, `free, takes only mac-build (check: the simulator service does not
+  answer)`.
+- **A reading that fails**, such as from an agent older than this setting,
+  keeps the machine's places waiting until one succeeds, and the failure is
+  logged. So does a result dated in the future, as after a clock is set back.
+  A machine that does not answer [rests](#when-a-machine-is-down).
+
+A check holds only new starts, unless the machine also sets
+`"stopWhenCheckFails": true`. Then the coordinator reads a busy machine's check
+too, and when it fails, removes each running job's runner from its scale set
+and stops the job, which GitHub marks failed. GitHub refuses to remove a runner
+that is running a job; the coordinator stops the job anyway and removes the
+runner once GitHub lets it. The job also stops when the coordinator has no open
+session for the runner's scale set, as after its pool leaves the setup, and so
+cannot ask GitHub first. A runner still waiting for its job is removed and
+stopped too, but only while such a session is open. Only a result that says
+fail, or one that is missing or too old, stops a job: a reading that fails, a
+narrower list and a borrow do not. A job that started before its machine opted
+in is left to finish.
+
+Checks are read only from Linux and macOS machines.
+
+### Pools for some repositories
+
+A pool may list the only repositories it serves, each one of `github.repos`:
+
+```json
+"github": {"repos": ["you/app", "you/public-fork"]},
+"pools": [{"label": "mac-build", "repos": ["you/app"]}, {"label": "fork-linux"}]
+```
+
+No other repository gets a scale set for `mac-build`, so a job there asking for
+that label waits at GitHub; no organization gets one either. A pool without
+`repos` serves every repository and organization, so to keep a public
+repository to one pool, list `repos` on every other pool. `check-config`
+refuses a repository none of the pools serves.
+
 ### Priority levels
 
 A job goes to a free place serving its pool on the machine with the fewest
@@ -674,8 +1103,10 @@ then the listed order, decide as before.
 A place counts as full while it runs a job or a borrow, while its machine is
 unreachable, cools down after a failed start or is held by a drain, while its
 Mac runs as many virtual Macs as macOS allows, and while its machine lacks the
-room for the job. A job waiting only for room keeps it at the lowest level
-where it waits.
+room for the job, or the free memory its [floor](#free-memory-floor) needs,
+or the free disk its [floor and the job's pool](#free-disk-floor) need, or is
+held by its [check](#machine-check). A job waiting only for
+room keeps it at the lowest level where it waits.
 
 Once a job has waited a minute with no free place, the coordinator logs
 `no free place for a waiting job` with a `why` naming each place serving its
@@ -706,8 +1137,9 @@ is read whole, the coordinator checks it as `check-config` does and applies
 it in place:
 
 - Repositories, organizations and pools the change adds get their scale set
-  sessions, and ones it removes have theirs closed. Every other session stays
-  open.
+  sessions, and ones it removes have theirs closed. A session stopped because
+  GitHub could not find its repository or organization is tried again. Every
+  other session stays open.
 - Machines, places, sizes, order rules and the other settings apply to the
   next job the coordinator places.
 - Running jobs run on, each with the setup and reservation it started with.
@@ -1028,8 +1460,8 @@ job breaks a final tie.
 
 | Rule | Puts first |
 | --- | --- |
-| `pool:NAME` | jobs asking for the pool NAME, which must be one of the setup's pools |
-| `last:NAME` | jobs not asking for pool NAME, which must be one of the setup's pools |
+| `pool:NAME,...` | jobs asking for one of the pools listed, each of which must be one of the setup's pools |
+| `last:NAME,...` | jobs not asking for any of the pools listed, each of which must be one of the setup's pools |
 | `label:NAME` | jobs from an open pull request labeled NAME, in the same repository (not from forks), including runs on its branch |
 | `waited:DURATION` | jobs that have waited at least DURATION, oldest first |
 | `workflow:GLOB,...` | jobs whose top-level workflow file (without `.yml`) matches, such as `release` or `deploy-*` |
@@ -1041,6 +1473,13 @@ A `pool:` rule matters where places serve several pools. To let short jobs that
 a merge waits on go ahead of everything else, give them a pool of their own,
 have the same places serve it, and list `pool:` first:
 `["pool:quick", "label:urgent", "waited:60m", "shortest"]`.
+
+Pools listed in one `pool:` rule tie, and the later rules order their jobs
+together; a rule per pool instead ranks every job of the first pool ahead of
+every job of the next, so a busy first pool holds the next back until the
+`waited:` rule, if any, lifts its jobs. To put a group of pools, such as a
+team's, ahead of the rest without ranking them among themselves, list them in
+one rule: `["waited:60m", "pool:team-api,team-web,team-docs", "shortest"]`.
 
 A `last:` rule matters where places of different pools share a machine's
 budget. The first-ranked job waiting only for room keeps it, so ranking a pool
@@ -1066,6 +1505,11 @@ cannot read. It allows every other job from the repository itself. Set
 - **Docker and Podman places share the machine's kernel.** A job that escapes
   its container reaches the machine. Rootless Podman reduces host privilege
   but is not VM isolation; use only trusted jobs in this experimental lane.
+- **Docker places reach the machine's networks.** On Docker's default
+  bridge, a job can reach the private addresses the machine reaches, such as
+  its local network or a tailnet. To keep jobs off them, create a Docker
+  network for the places, have the machine's firewall drop traffic from that
+  network's bridge to those addresses, and name it as each place's `network`.
 - **The runner image needs `/home/runner/run.sh` and `/bin/sh`.** Docker and
   Podman places use GitHub's runner image, `ghcr.io/actions/actions-runner`, by
   default. Another image must keep the runner at that path and a shell at
@@ -1080,6 +1524,11 @@ cannot read. It allows every other job from the repository itself. Set
   keeps it; a Hyper-V VM or an Apple container guest downloads and checks it
   afresh for each job. The version is pinned (2.338.1), and runners never
   update themselves.
+- **A check is only as good as its last run.** A machine that starts failing
+  keeps taking jobs until its timer runs the check again and the coordinator
+  reads it, and `stopWhenCheckFails` ends jobs as failed, not requeued. A rule
+  that must act at once, such as on losing mains power, belongs on the machine
+  itself.
 - **Host places are not fresh.** A host place runs its job as the SSH user,
   in a folder made for the job and removed after it, and ends every process
   the job started. Its tool cache is kept for the next job. Everything else
