@@ -458,14 +458,33 @@ coordinator's key sign in as that account. `--hyperv` turns Hyper-V on and lets
 the account make virtual machines; leave it out for account places only.
 Restart the machine if it says so.
 
+For ordinary account places, administrator setup may explicitly select
+`--account-wfp` on a Windows host where the existing group-based Defender
+rule is not effective. This uses the service's WFP backend, not a new
+coordinator provider. The choice is retained by later setup runs; it does
+not create or remove Defender rules or alter other firewall products.
+Its per-job, fresh-SID fixed outbound deny prefixes match the existing
+internet-only scope (private, link-local, carrier-grade NAT and multicast
+IPv4/IPv6 addresses). DNS Client and loopback remain allowed, and public
+GitHub egress remains permitted. The service records exact ownership in
+its protected account journal, verifies the actual suspended job token
+and owned policy before resuming the Job, and releases only its owned
+objects after native account cleanup. An unqualified signed self-update or automatic rollback is refused while
+this policy is enabled or an ownership record remains. Use a qualified
+administrator setup after draining jobs; do not downgrade to a service
+that cannot read the records. This is an experimental trusted private
+workflow lane; it is not a sandbox for untrusted code, and the broader
+integrated WFP policy still requires host qualification.
+
 Running `setup` again is harmless and installs the runner-up it is run with.
 Each version goes in a folder of its own, such as
 `C:\Program Files\runner-up\v0.1.11-1a2dc4c30dbf`, before anything stops, so
 a running job keeps its program. `setup` restarts the service only when its
 program or account changed, and first waits, up to 30 minutes, for the
 service's running Windows jobs to end, since a stop ends them; Ctrl+C while it
-waits changes nothing. Whatever stops `setup` partway, it starts the service
-again. Once the setup names a `release`, the service also updates itself (see
+waits changes nothing. Whatever stops ordinary `setup` partway, it starts the service
+again. For WFP opt-in, a stopped service is restarted only after the exact
+compatible program and settings read back; otherwise it stays stopped. Once the setup names a `release`, the service also updates itself (see
 [Updating runner-up](#updating-runner-up)).
 
 Then, on the coordinator:

@@ -14,16 +14,17 @@ import (
 var setupLibrary string
 
 type setupOptions struct {
-	User   string
-	Key    string
-	SSH    bool
-	HyperV bool
+	User       string
+	Key        string
+	SSH        bool
+	HyperV     bool
+	AccountWFP bool
 }
 
 // setupScript is setup.ps1 after the values it reads.
 func setupScript(source string, o setupOptions) string {
-	return fmt.Sprintf("$source = %s\n$user = %s\n$key = %s\n$ssh = $%t\n$hyperv = $%t\n",
-		psQuote(source), psQuote(o.User), psQuote(o.Key), o.SSH, o.HyperV) + setupLibrary
+	return fmt.Sprintf("$source = %s\n$user = %s\n$key = %s\n$ssh = $%t\n$hyperv = $%t\n$accountWfp = $%t\n",
+		psQuote(source), psQuote(o.User), psQuote(o.Key), o.SSH, o.HyperV, o.AccountWFP) + setupLibrary
 }
 
 // SetupMain is `runner-up setup`, run once on a Windows machine as an
@@ -35,6 +36,7 @@ func SetupMain(args []string) int {
 	keyFile := fs.String("ssh-key", "", "a public key file (such as the coordinator's id_ed25519.pub) to let that account sign in with")
 	fs.BoolVar(&o.SSH, "ssh", false, "turn on Windows' OpenSSH server")
 	fs.BoolVar(&o.HyperV, "hyperv", false, "turn on Hyper-V and let the account make VMs, for Hyper-V places")
+	fs.BoolVar(&o.AccountWFP, "account-wfp", false, "opt in to the service-owned WFP internet-only policy for ordinary account places (preserved on later setup)")
 	if code, stop := cli.Parse(fs, args, false); stop {
 		return code
 	}

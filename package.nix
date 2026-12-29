@@ -8,7 +8,7 @@ buildGo127Module {
   inherit version;
 
   src = lib.cleanSource ./.;
-  vendorHash = "sha256-SudR8inORWnF/fKHl9F7oQh5l9p7/VCiIDYVvzephXg=";
+  vendorHash = "sha256-EgOYHdCfiLfeUHLUT8B9Yc+DeIycVogug7EUVfqraK4=";
 
   subPackages = [ "." ];
 

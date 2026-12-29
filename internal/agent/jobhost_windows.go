@@ -34,6 +34,9 @@ type winHost struct {
 	// SetProcessWindowStation applies to the whole service; one job's
 	// desktop is made at a time.
 	stationMu sync.Mutex
+	// Service-local policy backend, not a request-selected command.
+	accountWFP         accountNetworkPolicy
+	accountWFPRequired bool
 }
 
 const (
@@ -374,6 +377,12 @@ func (h *winHost) prepareAccountMXCStart(a Account) (accountMXCStartSpec, error)
 }
 
 func (h *winHost) Start(a Account, password []uint16, input []byte, share config.Share, provider string) (r Running, err error) {
+	if provider == "" && h.accountWFPRequired && a.NetworkWFP == nil {
+		return nil, errors.New("account WFP enabled but no durable ownership record")
+	}
+	if a.NetworkWFP != nil && (provider != "" || h.accountWFP == nil) {
+		return nil, errors.New("account WFP verification backend unavailable or incompatible provider")
+	}
 	application, commandLine := h.powershell, jobCommandLine(h.powershell, h.folder(a))
 	if provider == jobProviderAccountMXC {
 		spec, err := h.prepareAccountMXCStart(a)
@@ -468,6 +477,24 @@ func (h *winHost) Start(a Account, password []uint16, input []byte, share config
 		windows.TerminateProcess(pi.Process, 1)
 		stdin.Close()
 		return nil, fmt.Errorf("contain: %w", err)
+	}
+	// Verify the actual process token and exact owned filter cohort while
+	// the process is still suspended and already assigned to the Job.
+	// No JIT bytes have been delivered, and a mismatch never resumes it.
+	if a.NetworkWFP != nil {
+		var token windows.Token
+		if err := windows.OpenProcessToken(pi.Process, windows.TOKEN_QUERY, &token); err != nil {
+			windows.TerminateProcess(pi.Process, 1)
+			stdin.Close()
+			return nil, fmt.Errorf("account WFP actual process token: %w", err)
+		}
+		verifyErr := h.accountWFP.Verify(a, *a.NetworkWFP, token)
+		token.Close()
+		if verifyErr != nil {
+			windows.TerminateProcess(pi.Process, 1)
+			stdin.Close()
+			return nil, fmt.Errorf("account WFP pre-resume verification: %w", verifyErr)
+		}
 	}
 	if _, err := windows.ResumeThread(pi.Thread); err != nil {
 		stdin.Close()

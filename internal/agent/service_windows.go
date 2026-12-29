@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -39,15 +38,6 @@ const (
 	// its own (FILE_CREATE_PIPE_INSTANCE is FILE_APPEND_DATA).
 	clientAccess = windows.FILE_GENERIC_READ | windows.FILE_WRITE_DATA // 0x12008b
 )
-
-// serviceSettings is what runner-up setup writes to service.json in the
-// service's own folder.
-type serviceSettings struct {
-	// User is the runner account.
-	User string `json:"user"`
-	// Experimental local owner opt-in; false/missing preserves account jobs.
-	AccountMXC bool `json:"accountMXC,omitempty"`
-}
 
 // stateDir holds the service's settings, the account record and the log.
 // Every account may make folders in ProgramData, so the service takes its own
@@ -176,8 +166,9 @@ func prepare(log *slog.Logger) (serviceSettings, string, error) {
 	if err != nil {
 		return st, "", fmt.Errorf("no settings; run runner-up setup: %w", err)
 	}
-	if err := json.Unmarshal(b, &st); err != nil || st.User == "" {
-		return st, "", fmt.Errorf("service.json names no runner account; run runner-up setup")
+	st, err = decodeServiceSettings(b)
+	if err != nil {
+		return st, "", fmt.Errorf("invalid service.json: %w", err)
 	}
 	q, err := local(jobGroup)
 	if err != nil {
@@ -222,6 +213,10 @@ func (h *handler) Execute(_ []string, requests <-chan svc.ChangeRequest, status 
 		log.Error("cannot start", "err", err)
 		return true, 1
 	}
+	// Keep recovery available even if new jobs do not opt in. Constructing
+	// the backend does not create any WFP objects.
+	host.accountWFP = newAccountWFP()
+	host.accountWFPRequired = settings.AccountWFP
 	var download sync.Mutex
 	files := func(req JobRequest) (map[string][]byte, error) {
 		// One download at a time: a second would replace the archive while
@@ -243,7 +238,7 @@ func (h *handler) Execute(_ []string, requests <-chan svc.ChangeRequest, status 
 		checkMXC = host.checkAccountMXCBinary
 	}
 	server := NewServer(Options{Records: filepath.Join(stateDir(), "job-accounts.json"), Files: files,
-		AccountMXCCheck: checkMXC, Update: update, Platform: release.Platform("windows", runtime.GOARCH), Keys: release.SigningKeys()}, host, log)
+		AccountMXCCheck: checkMXC, AccountWFPEnabled: settings.AccountWFP, AccountWFP: host.accountWFP, Update: update, Platform: release.Platform("windows", runtime.GOARCH), Keys: release.SigningKeys()}, host, log)
 	// After a restart or a power cut, delete whatever a cut-off job left
 	// before taking another.
 	if err := server.Sweep(""); err != nil {
@@ -348,6 +343,21 @@ func beginServiceTrial(log *slog.Logger) bool {
 		t.Started = time.Now()
 		log.Info("runner-up service runs a new version on trial", "version", t.Version, "before", t.From, "trial", serviceTrialWindow)
 	default:
+		// An older trial target may not recover the WFP ownership or
+		// enforce future jobs. Keep the recovery-capable program; normal
+		// startup Sweep still runs.
+		var settings serviceSettings
+		b, e := os.ReadFile(filepath.Join(stateDir(), "service.json"))
+		if e == nil {
+			settings, e = decodeServiceSettings(b)
+		}
+		if e == nil {
+			e = accountWFPReplacementAllowed(settings.AccountWFP, filepath.Join(stateDir(), "job-accounts.json"))
+		}
+		if e != nil {
+			log.Error("service trial rollback held to preserve account network policy", "err", e)
+			return false
+		}
 		log.Error("runner-up service stopped on trial; going back to the version before", "version", t.Version, "before", t.From)
 		err := setServiceProgram(t.From)
 		if err != nil {

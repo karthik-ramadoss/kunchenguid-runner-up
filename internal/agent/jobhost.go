@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -50,6 +51,21 @@ type Account struct {
 	// SID is empty only between recording the name and the account existing.
 	SID   string `json:"sid"`
 	Place string `json:"place"`
+	// NetworkWFP is the service-owned durable WFP ownership intent and
+	// readback for this exact account. Nil means no object creation began.
+	// It is never accepted from the coordinator request.
+	NetworkWFP *accountWFPState `json:"networkWfp,omitempty"`
+}
+
+// accountWFPJournalPolicy is the platform-neutral service lifecycle seam.
+// Intent creates fresh ownership IDs, not OS objects. Install persists
+// authority and observed metadata via the callback before proceeding.
+// Release verifies exact absence, idempotently, before the account record
+// may be dropped. The platform Host verifies the actual suspended token.
+type accountWFPJournalPolicy interface {
+	Intent(Account) (accountWFPState, error)
+	Install(Account, accountWFPState, func(accountWFPState) error) error
+	Release(Account, accountWFPState) error
 }
 
 // Files the service writes into a job's folder. The guard keeps a .ps1 name:
@@ -248,7 +264,11 @@ type Options struct {
 	// AccountMXCCheck exists only after explicit service-owner opt-in. It
 	// verifies the static native dependency, not actual runtime qualification.
 	AccountMXCCheck func() error
-	NewSecret       func() ([]uint16, error)
+	// Local owner opt-in for ordinary account jobs; not a wire provider.
+	// The backend remains available for old record recovery even if disabled.
+	AccountWFPEnabled bool
+	AccountWFP        accountWFPJournalPolicy
+	NewSecret         func() ([]uint16, error)
 	// CleanWait is how long a clean request waits for the place's job to
 	// finish cleaning up.
 	CleanWait time.Duration
@@ -387,17 +407,36 @@ func wipe[T byte | uint16](b []T) {
 // Records: every account the service made and has not yet deleted, so a
 // restart finds what a cut-off job left. Only SYSTEM and Administrators may
 // read the file (protectFile).
-func (s *Server) load() ([]Account, error) {
-	b, err := os.ReadFile(s.opts.Records)
+func (s *Server) load() ([]Account, error) { return loadAccountRecords(s.opts.Records) }
+
+func loadAccountRecords(path string) ([]Account, error) {
+	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	// All versions of this writer persist an array (including [] for no
+	// accounts). null, unexpected fields or duplicate account identities
+	// are not evidence of absent network ownership.
+	b = bytes.TrimSpace(b)
+	if len(b) < 2 || b[0] != '[' || b[len(b)-1] != ']' || !json.Valid(b) {
+		return nil, fmt.Errorf("%s: invalid account journal array", path)
+	}
 	var as []Account
-	if err := json.Unmarshal(b, &as); err != nil {
-		return nil, fmt.Errorf("%s: %w", s.opts.Records, err)
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&as); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	seen := make(map[string]bool, len(as))
+	for _, a := range as {
+		name := strings.ToLower(a.Name)
+		if name == "" || a.Place == "" || seen[name] {
+			return nil, fmt.Errorf("%s: empty or duplicate account identity", path)
+		}
+		seen[name] = true
 	}
 	return as, nil
 }
@@ -418,14 +457,54 @@ func (s *Server) save(as []Account) error {
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+	b = append(b, '\n')
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
 		return err
+	}
+	_, writeErr := f.Write(b)
+	if writeErr == nil {
+		writeErr = f.Sync()
+	}
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	if err := s.opts.protectRecords(tmp); err != nil {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, s.opts.Records)
+	if err := replaceAccountRecords(tmp, s.opts.Records); err != nil {
+		return err
+	}
+	got, err := os.ReadFile(s.opts.Records)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(got, b) {
+		return errors.New("account journal readback mismatch")
+	}
+	return nil
+}
+
+// reserve adds a never-before-recorded name. A collision across concurrent
+// places must not overwrite another account's durable network ownership.
+func (s *Server) reserve(a Account) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	as, err := s.load()
+	if err != nil {
+		return err
+	}
+	for _, x := range as {
+		if x.Name == a.Name {
+			return fmt.Errorf("account name %s is already recorded", a.Name)
+		}
+	}
+	return s.save(append(as, a))
 }
 
 // record adds or updates a, or removes it when drop is set.
@@ -477,6 +556,9 @@ func (s *Server) Sweep(place string) error {
 func (s *Server) clean(a Account) error {
 	log := s.log.With("account", a.Name)
 	if a.SID == "" {
+		if a.NetworkWFP != nil {
+			return errors.New("WFP account journal has no SID; retaining record")
+		}
 		// Recorded before the account was made: it is ours if it exists.
 		sid, err := s.host.LookupAccount(a.Name)
 		if err != nil {
@@ -513,6 +595,17 @@ func (s *Server) clean(a Account) error {
 	}
 	if first != nil {
 		return first
+	}
+	// End the account and all its native resources before releasing any
+	// network block. Failed/ambiguous release retains the same record and
+	// all known ownership keys for the next ordinary Sweep.
+	if a.NetworkWFP != nil {
+		if s.opts.AccountWFP == nil {
+			return errors.New("WFP recovery backend unavailable; retaining account record")
+		}
+		if err := s.opts.AccountWFP.Release(a, *a.NetworkWFP); err != nil {
+			return fmt.Errorf("release account network policy: %w", err)
+		}
 	}
 	log.Info("job account deleted")
 	return s.record(a, true)
@@ -585,6 +678,12 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 // service. No job runs meanwhile, and none starts once the service is to
 // restart as the new version.
 func (s *Server) update(req JobRequest, in io.Reader, out io.Writer) error {
+	// An ordinary upstream signed archive does not declare that it
+	// understands this local account policy. Do not silently replace the
+	// opt-in backend. A qualified administrator setup is still available.
+	if s.opts.AccountWFPEnabled {
+		return s.refuse(out, errors.New("account WFP enabled; install a compatible qualified version through administrator setup"))
+	}
 	if s.opts.Update == nil {
 		return s.refuse(out, errors.New("this service does not update itself"))
 	}
@@ -604,12 +703,35 @@ func (s *Server) update(req JobRequest, in io.Reader, out io.Writer) error {
 	if err := s.pause(); err != nil {
 		return s.refuse(out, err)
 	}
+	if err := accountWFPReplacementAllowed(false, s.opts.Records); err != nil {
+		s.resume()
+		return s.refuse(out, err)
+	}
 	if err := s.opts.Update(v, archive); err != nil {
 		s.resume()
 		return s.refuse(out, err)
 	}
 	s.log.Info("installed a signed release; restarting as it", "version", v)
 	fmt.Fprintf(out, "%s%s%s\n", servicePrefix, serviceUpdatingTo, v)
+	return nil
+}
+
+// accountWFPReplacementAllowed guards an unqualified replacement or
+// rollback. A missing journal is the normal pre-job state; an unreadable
+// journal is not evidence that there is no managed ownership.
+func accountWFPReplacementAllowed(enabled bool, records string) error {
+	if enabled {
+		return errors.New("account WFP enabled; incompatible service replacement refused")
+	}
+	as, err := loadAccountRecords(records)
+	if err != nil {
+		return fmt.Errorf("cannot establish account network ownership before service replacement: %w", err)
+	}
+	for _, a := range as {
+		if a.NetworkWFP != nil {
+			return errors.New("account network ownership remains; recover it before service replacement")
+		}
+	}
 	return nil
 }
 
@@ -620,6 +742,9 @@ func (s *Server) refuse(out io.Writer, err error) error {
 }
 
 func (s *Server) run(ctx context.Context, req JobRequest, out io.Writer, gone <-chan struct{}) (code int, err error) {
+	if s.opts.AccountWFPEnabled && req.Provider == "" && s.opts.AccountWFP == nil {
+		return 0, errors.New("account WFP enabled without recovery backend")
+	}
 	files, err := s.opts.Files(req)
 	if err != nil {
 		return 0, err
@@ -632,7 +757,7 @@ func (s *Server) run(ctx context.Context, req JobRequest, out io.Writer, gone <-
 	log := s.log.With("account", name, "place", req.Place)
 	// Record the name before the account exists, so a power cut at any
 	// later moment leaves a record the next sweep acts on.
-	if err := s.record(a, false); err != nil {
+	if err := s.reserve(a); err != nil {
 		return 0, err
 	}
 	password, err := s.opts.NewSecret()
@@ -655,7 +780,14 @@ func (s *Server) run(ctx context.Context, req JobRequest, out io.Writer, gone <-
 		s.clean(a)
 		return 0, err
 	}
+	journalUncertain := false
 	defer func() {
+		// Do not release against a stale in-memory ownership snapshot if
+		// publishing/readback of the authoritative record was uncertain.
+		// No child may start on this path; the next Sweep reconciles it.
+		if journalUncertain {
+			return
+		}
 		if cerr := s.clean(a); cerr != nil && err == nil {
 			err = cerr
 		}
@@ -664,6 +796,28 @@ func (s *Server) run(ctx context.Context, req JobRequest, out io.Writer, gone <-
 
 	if err := s.host.Prepare(a, files); err != nil {
 		return 0, fmt.Errorf("could not prepare %s: %w", name, err)
+	}
+	if s.opts.AccountWFPEnabled && req.Provider == "" {
+		intent, err := s.opts.AccountWFP.Intent(a)
+		if err != nil {
+			return 0, fmt.Errorf("make account network intent: %w", err)
+		}
+		persist := func(state accountWFPState) error {
+			next := a
+			next.NetworkWFP = &state
+			if err := s.record(next, false); err != nil {
+				journalUncertain = true
+				return err
+			}
+			a = next
+			return nil
+		}
+		if err := persist(intent); err != nil {
+			return 0, fmt.Errorf("record account network intent: %w", err)
+		}
+		if err := s.opts.AccountWFP.Install(a, intent, persist); err != nil {
+			return 0, fmt.Errorf("install account network policy: %w", err)
+		}
 	}
 	job, err := s.host.Start(a, password, []byte(req.Registration+"\n"), config.Share{Cores: req.Cores, MemoryMB: req.MemoryMB}, req.Provider)
 	wipe(password)

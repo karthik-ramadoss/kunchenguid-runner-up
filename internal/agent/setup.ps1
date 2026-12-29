@@ -5,10 +5,11 @@
 #   $key     a public key to let that account sign in with, or ''
 #   $ssh     $true to turn on Windows' OpenSSH server
 #   $hyperv  $true to turn on Hyper-V and let $user make VMs
+#   $accountWfp  opt in to the service-owned WFP account policy
 # Running it again is harmless and updates the program. It restarts the
 # service only when its program or settings changed, once no Windows job runs,
 # since a stop ends the jobs the service runs; and whatever happens, it leaves
-# the service running.
+# the service running, except when an opted-in WFP program/settings readback fails.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $programDir = Join-Path $env:ProgramFiles 'runner-up'
@@ -118,24 +119,84 @@ public static void Add(string sid, string[] rights) {
 }
 [RunnerUp.Rights]::Add($groupSid, @('SeBatchLogonRight', 'SeDenyInteractiveLogonRight', 'SeDenyRemoteInteractiveLogonRight', 'SeDenyNetworkLogonRight'))
 
+# These guards are pure: setup reads the actual state and must pass the
+# exact values; the tests exercise them without SCM or firewall operations.
+function Read-RunnerUpPriorSettings([string]$rawSettings) {
+    $rawSettings = $rawSettings.Trim()
+    if (-not $rawSettings.StartsWith('{') -or -not $rawSettings.EndsWith('}')) {
+        throw 'Invalid saved service settings object; preserve.'
+    }
+    $priorSettings = ConvertFrom-Json -InputObject $rawSettings
+    if ($priorSettings -isnot [PSCustomObject] -or $priorSettings.user -isnot [string] -or [string]::IsNullOrWhiteSpace($priorSettings.user)) {
+        throw 'Invalid saved runner account; preserve.'
+    }
+    $priorWfp = $priorSettings.PSObject.Properties['accountWFP']
+    if ($null -ne $priorWfp -and $priorWfp.Value -isnot [bool]) {
+        throw 'Invalid saved accountWFP setting; preserve.'
+    }
+    return $priorSettings
+}
+
+function Assert-RunnerUpWfpStartReady($actualService, [string]$actualSettings, [string]$expectedPath, [string]$expectedSettings, [string]$expectedMode = 'Auto') {
+    if (-not $actualService -or $actualService.PathName -cne $expectedPath -or $actualService.StartMode -ne $expectedMode -or
+        $actualService.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM') -or $actualSettings -cne $expectedSettings) {
+        throw 'WFP opt-in program/settings readback mismatch; service remains stopped. Reconcile the exact compatible setup.'
+    }
+}
+
+# WFP opt-in is only published while the old service cannot auto-start.
+# Keeping the disabled state on failure also protects a later reboot.
+# The callbacks are fixed setup internals; unit tests use a synthetic SCM.
+function Invoke-RunnerUpWfpTransition([scriptblock]$disable, [scriptblock]$publish, [scriptblock]$verify, [scriptblock]$enable, [scriptblock]$failDisable) {
+    try {
+        & $disable
+        & $publish
+        & $verify 'Disabled'
+        & $enable
+        & $verify 'Auto'
+    } catch {
+        $failure = $_
+        & $failDisable
+        throw $failure
+    }
+}
+
+# Protect the existing state before reading the saved local opt-in. A
+# routine setup/update must not silently disable the previously enabled
+# backend. Existing settings remain unchanged until the service is drained.
+New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+Set-RunnerUpAcl $stateDir @(@($system, 'FullControl'), @($admins, 'FullControl'))
+$settingsFile = Join-Path $stateDir 'service.json'
+if (Test-Path -LiteralPath $settingsFile) {
+    $existingSettings = Get-Item -LiteralPath $settingsFile -Force
+    if ($existingSettings.PSIsContainer -or ($existingSettings.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Unexpected service settings file; preserve.'
+    }
+    $priorSettings = Read-RunnerUpPriorSettings ([IO.File]::ReadAllText($settingsFile))
+    if ($priorSettings.accountWFP -eq $true) { $accountWfp = $true }
+}
+
 # Internet only: job accounts reach no private, link-local, carrier-grade
 # NAT or multicast address. DNS and loopback still work: Windows'
-# DNS Client asks the resolver, not the job.
-Remove-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
-New-NetFirewallRule -Name $ruleName -DisplayName 'runner-up job accounts: internet only' -Direction Outbound -Action Block `
-    -LocalUser "D:(A;;CC;;;$groupSid)" -RemoteAddress @(
-        '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '255.255.255.255',
-        'fc00::/7', 'fe80::/10', 'ff00::/8') | Out-Null
+# DNS Client asks the resolver, not the job. The opt-in WFP backend supplies
+# the same fixed outbound scope itself, without changing Defender or a
+# third-party firewall product. Existing group rule is left untouched.
+if (-not $accountWfp) {
+    Remove-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+    New-NetFirewallRule -Name $ruleName -DisplayName 'runner-up job accounts: internet only' -Direction Outbound -Action Block `
+        -LocalUser "D:(A;;CC;;;$groupSid)" -RemoteAddress @(
+            '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/12', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '255.255.255.255',
+            'fc00::/7', 'fe80::/10', 'ff00::/8') | Out-Null
+}
 
 # Long paths; git also gets core.longpaths in each job.
 Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Type DWord -Value 1
 
 # The service's settings: the one account, besides SYSTEM and
 # Administrators, that may ask it for jobs.
-New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
-Set-RunnerUpAcl $stateDir @(@($system, 'FullControl'), @($admins, 'FullControl'))
-$settingsFile = Join-Path $stateDir 'service.json'
-$settings = @{ user = $account.Name } | ConvertTo-Json -Compress
+$settingsMap = @{ user = $account.Name }
+if ($accountWfp) { $settingsMap.accountWFP = $true }
+$settings = $settingsMap | ConvertTo-Json -Compress
 $settingsChanged = -not (Test-Path -LiteralPath $settingsFile) -or [IO.File]::ReadAllText($settingsFile) -ne $settings
 
 # The service ends every job it runs when it stops, so it stops only between
@@ -170,8 +231,61 @@ $binPath = "`"$program`" service"
 $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
 $before = if ($service) { Get-CimInstance Win32_Service -Filter "Name='$serviceName'" } else { $null }
 $changed = -not $service -or $before.PathName -ne $binPath -or $before.StartMode -ne 'Auto' -or $settingsChanged
+$wfpTransitionComplete = $false
 try {
-    if ($changed) {
+    if ($changed -and $accountWfp) {
+        if ($service -and $service.Status -ne 'Stopped') { Wait-RunnerUpJobs }
+        Invoke-RunnerUpWfpTransition {
+            $now = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+            if ($before) {
+                if (-not $now -or $now.PathName -cne $before.PathName -or $now.StartName -ne $before.StartName) {
+                    throw 'Existing service identity changed; preserve.'
+                }
+                Set-Service -Name $serviceName -StartupType Disabled
+                $now = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+                if (-not $now -or $now.PathName -cne $before.PathName -or $now.StartMode -ne 'Disabled') {
+                    throw 'Could not verify old service disabled; no WFP settings published.'
+                }
+                if ((Get-Service -Name $serviceName).Status -ne 'Stopped') {
+                    Stop-Service -Name $serviceName
+                    (Get-Service -Name $serviceName).WaitForStatus('Stopped', [TimeSpan]::FromMinutes(4))
+                }
+            } elseif ($now) { throw 'Unexpected pre-existing service; preserve.' }
+        } {
+            [IO.File]::WriteAllText($settingsFile, $settings)
+            if (-not $before) {
+                New-Service -Name $serviceName -DisplayName 'runner-up' -BinaryPathName $binPath -StartupType Disabled `
+                    -Description 'Runs each Windows CI job of runner-up as a fresh standard account and deletes it afterwards.' | Out-Null
+            } else {
+                $now = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+                if (-not $now -or $now.PathName -cne $before.PathName -or $now.StartMode -ne 'Disabled' -or $now.State -ne 'Stopped') {
+                    throw 'Old service is not the exact stopped disabled preimage; preserve.'
+                }
+                $r = Invoke-CimMethod -InputObject $now -MethodName Change -Arguments @{ PathName = $binPath; StartMode = 'Disabled' }
+                if ($r.ReturnValue -ne 0) { throw "Could not update the disabled runner-up service ($($r.ReturnValue))." }
+            }
+        } {
+            param($mode)
+            if (-not (Test-RunnerUpCopy $program)) { throw 'WFP opt-in installed executable hash mismatch; service remains stopped.' }
+            $now = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+            $actualSettings = if (Test-Path -LiteralPath $settingsFile) { [IO.File]::ReadAllText($settingsFile) } else { '' }
+            Assert-RunnerUpWfpStartReady $now $actualSettings $binPath $settings $mode
+        } {
+            Set-Service -Name $serviceName -StartupType Automatic
+        } {
+            $now = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+            if ($now) {
+                if (($now.PathName -cne $binPath -and (-not $before -or $now.PathName -cne $before.PathName)) -or
+                    $now.StartName -notin @('LocalSystem','NT AUTHORITY\SYSTEM')) {
+                    throw 'Unexpected service identity after WFP setup failure; no automatic restart.'
+                }
+                if ($now.StartMode -ne 'Disabled') { Set-Service -Name $serviceName -StartupType Disabled }
+                $now = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+                if (-not $now -or $now.StartMode -ne 'Disabled') { throw 'Could not verify disabled recovery state; no automatic restart.' }
+            }
+        }
+        $wfpTransitionComplete = $true
+    } elseif ($changed) {
         if ($service -and $service.Status -ne 'Stopped') {
             Wait-RunnerUpJobs
             Write-Host 'Restarting the runner-up service as the new program.'
@@ -196,8 +310,19 @@ try {
     & sc.exe failureflag $serviceName 1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not set the runner-up service to restart after it stops itself.' }
 } finally {
-    # Whatever stopped this script, the service is never left stopped.
-    if ((Get-Service -Name $serviceName -ErrorAction SilentlyContinue) -and (Get-Service -Name $serviceName).Status -ne 'Running') {
+    # Preserve the normal startup behavior unless doing so could start an
+    # older/non-WFP binary or stale settings against the opted-in lane.
+    if ($accountWfp -and $changed -and -not $wfpTransitionComplete) {
+        Write-Warning 'WFP setup did not complete; service is not automatically restarted. Reconcile the exact disabled state.'
+    } elseif ((Get-Service -Name $serviceName -ErrorAction SilentlyContinue) -and (Get-Service -Name $serviceName).Status -ne 'Running') {
+        if ($accountWfp) {
+            if (-not (Test-RunnerUpCopy $program)) {
+                throw 'WFP opt-in installed executable hash mismatch; service remains stopped.'
+            }
+            $actualService = Get-CimInstance Win32_Service -Filter "Name='$serviceName'"
+            $actualSettings = if (Test-Path -LiteralPath $settingsFile) { [IO.File]::ReadAllText($settingsFile) } else { '' }
+            Assert-RunnerUpWfpStartReady $actualService $actualSettings $binPath $settings
+        }
         Start-Service -Name $serviceName
         (Get-Service -Name $serviceName).WaitForStatus('Running', [TimeSpan]::FromMinutes(1))
     }

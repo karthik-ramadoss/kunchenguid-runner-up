@@ -5,11 +5,15 @@ go 1.27.3
 require (
 	github.com/actions/scaleset v0.5.0
 	golang.org/x/crypto v0.58.0
-	golang.org/x/sys v0.49.0
+	golang.org/x/sys v0.50.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (
 	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/tailscale/wf v0.0.0-20261217075928-a7e78b7e3968
+	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb // indirect
 )
+
+replace github.com/tailscale/wf => ./third_party/wf

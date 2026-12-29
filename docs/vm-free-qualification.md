@@ -114,6 +114,20 @@ and connected job remain outstanding. Broad outbound network access is
 not a destination allowlist; no public-fork or multi-tenant claim. The
 existing Windows account provider remains unchanged by default.
 
+The service-owned WFP integration candidate is a separate local opt-in
+for ordinary account jobs, not account-mxc. The narrow previous native
+synthetic proof established that exact per-SID filtering can deny a
+single IPv4 TCP endpoint without changing Bitdefender or the Defender
+rule category ownership, while the two SYSTEM controls succeed. The
+same actual test verified the assigned native sublayer weight and
+exact filter and account teardown. This does not establish the entire
+production prefix scope, IPv6, all protocols, or connected Windows CI.
+The integrated source reproduces the original internet-only policy
+contract in setup, preserving DNS Client and loopback. Actual
+representative integrated policy and real trusted private job acceptance
+remain required before enabling production. No broader isolation or
+host firewall change is implied.
+
 ## Shared acceptance
 
 All complete local short Go tests and Linux amd64, Darwin arm64,
