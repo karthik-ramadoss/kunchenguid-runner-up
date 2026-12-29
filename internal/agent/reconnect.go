@@ -29,8 +29,8 @@ import (
 // by "stop" from whoever holds the link, by SIGTERM or SIGINT, or by a later
 // run of the same place asking this one to let go (askToLetGo).
 //
-// The attach reaches the run through a listener on this machine's loopback
-// address, whose port and secret the run keeps in the place's folder, which
+// The attach reaches the run through a private Unix socket on Linux or a
+// loopback listener elsewhere, with a secret in the place's folder, which
 // only the agent's account may read. The run hands the attach the output it
 // held and reports to it from then on, ending with the line exitMarker and
 // its exit code. A run whose place ended while it had no link keeps its
@@ -227,12 +227,12 @@ func (s *session) listen(a *AgentRun) (func(), error) {
 	if _, err := rand.Read(secret); err != nil {
 		return nil, err
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, address, err := listenRunTransport(a)
 	if err != nil {
 		return nil, err
 	}
 	path := filepath.Join(a.Dir(), linkFile)
-	record := fmt.Sprintf("%d %s\n", l.Addr().(*net.TCPAddr).Port, hex.EncodeToString(secret))
+	record := fmt.Sprintf("%s %s\n", address, hex.EncodeToString(secret))
 	if err := os.WriteFile(path, []byte(record), 0o600); err != nil {
 		l.Close()
 		return nil, err
@@ -296,11 +296,11 @@ func dialRun(a *AgentRun, word string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	port, secret, ok := strings.Cut(strings.TrimSpace(string(data)), " ")
-	if _, err := strconv.Atoi(port); !ok || err != nil {
+	address, secret, ok := strings.Cut(strings.TrimSpace(string(data)), " ")
+	if !ok {
 		return nil, errors.New("unreadable link record")
 	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", port), 10*time.Second)
+	conn, err := dialRunTransport(a, address)
 	if err != nil {
 		return nil, err
 	}
