@@ -14,6 +14,13 @@ import (
 
 // Account and Hyper-V places run only on Windows.
 type accountProvider struct{}
+type accountMXCProvider struct{}
+
+func (accountMXCProvider) run(context.Context, *AgentRun, string, io.Writer) error {
+	return errWindowsOnly
+}
+func (accountMXCProvider) clean(context.Context, *AgentRun) error { return nil }
+func accountMXCReady() string                                     { return errWindowsOnly.Error() }
 
 var errWindowsOnly = errors.New("runs only on Windows")
 

@@ -298,3 +298,40 @@ func TestPriorityLevels(t *testing.T) {
 		}
 	}
 }
+
+func TestHostMXCRejectsForksImagesAndExternalCache(t *testing.T) {
+	for _, tc := range []struct {
+		fork         bool
+		image, cache string
+		ok           bool
+	}{
+		{false, "", "", true}, {true, "", "", false}, {false, "image", "", false}, {false, "", "/outside", false},
+	} {
+		cfg := initialSetup(t)
+		cfg.AllowForkPullRequests = tc.fork
+		cfg.Machines = []Machine{{Name: "mac", SSH: []string{"ci@mac"}, Cores: 8, MemoryMB: 16384, Places: []Place{{ID: "mac-1", Provider: ProviderHostMXC, Image: tc.image, ToolCache: tc.cache, Pools: []string{"ru-linux"}, Cores: 2, MemoryMB: 4096}}}}
+		cfg.Defaults()
+		if err := cfg.Validate(); (err == nil) != tc.ok {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+	}
+}
+
+func TestAccountMXCRejectsForksImagesAndOtherPlatforms(t *testing.T) {
+	for _, tc := range []struct {
+		os    string
+		fork  bool
+		image string
+		ok    bool
+	}{
+		{"windows", false, "", true}, {"windows", true, "", false}, {"windows", false, "image", false}, {"", false, "", false},
+	} {
+		cfg := initialSetup(t)
+		cfg.AllowForkPullRequests = tc.fork
+		cfg.Machines = []Machine{{Name: "win", OS: tc.os, SSH: []string{"ci@win"}, Cores: 8, MemoryMB: 16384, Places: []Place{{ID: "win-1", Provider: ProviderAccountMXC, Image: tc.image, Pools: []string{"ru-linux"}, Cores: 2, MemoryMB: 4096}}}}
+		cfg.Defaults()
+		if err := cfg.Validate(); (err == nil) != tc.ok {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+	}
+}

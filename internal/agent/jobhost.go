@@ -74,7 +74,7 @@ type Host interface {
 	// share of the machine, with input on its standard input, from a token
 	// that may not shut the machine down. The command line never carries
 	// input.
-	Start(a Account, password []uint16, input []byte, share config.Share) (Running, error)
+	Start(a Account, password []uint16, input []byte, share config.Share, provider string) (Running, error)
 
 	// The cleanup steps, in this order: first nothing may sign in as the
 	// account again, so nothing it left can start once its processes end.
@@ -112,7 +112,10 @@ type JobRequest struct {
 	// waiting for a job still cleaning up), probe (answer that the service
 	// is there, and its version) or update (replace the service with a
 	// signed release).
-	Op         string `json:"op"`
+	Op string `json:"op"`
+	// Provider is empty for the historical account route. An explicit MXC
+	// request must never silently degrade to an account-only run.
+	Provider   string `json:"provider,omitempty"`
 	Place      string `json:"place,omitempty"`
 	Cores      int    `json:"cores,omitempty"`
 	MemoryMB   int    `json:"memoryMB,omitempty"`
@@ -136,6 +139,7 @@ type ServiceUpdate struct {
 }
 
 const jobRequestVersion = "runner-up/1"
+const jobProviderAccountMXC = "account-mxc"
 
 // maxJobRequest bounds a request line, so a broken or hostile sender cannot
 // make the service hold an unbounded one.
@@ -144,6 +148,15 @@ const maxJobRequest = 128 << 10
 func (r JobRequest) check() error {
 	if r.Version != jobRequestVersion {
 		return fmt.Errorf("not a %s request", jobRequestVersion)
+	}
+	if r.Provider != "" && r.Provider != jobProviderAccountMXC {
+		return errors.New("unknown account job provider")
+	}
+	if r.Provider != "" && r.Op != "run" && r.Op != "probe" {
+		return errors.New("account job provider is supported only for run and probe requests")
+	}
+	if r.Provider == jobProviderAccountMXC && r.Op == "run" && r.AllowForks {
+		return errors.New("experimental account-mxc is restricted to trusted jobs; fork guard required")
 	}
 	if r.Op == "probe" {
 		return nil
@@ -226,10 +239,16 @@ const (
 // Options are the service's settings.
 type Options struct {
 	Records string
-	MaxJob  time.Duration
+	// protectRecords defaults to the service-only ACL. In-package fake-host
+	// tests use their temporary ordinary-user fixture record instead.
+	protectRecords func(string) error
+	MaxJob         time.Duration
 	// Files gives a job's start script and fork guard.
-	Files     func(req JobRequest) (map[string][]byte, error)
-	NewSecret func() ([]uint16, error)
+	Files func(req JobRequest) (map[string][]byte, error)
+	// AccountMXCCheck exists only after explicit service-owner opt-in. It
+	// verifies the static native dependency, not actual runtime qualification.
+	AccountMXCCheck func() error
+	NewSecret       func() ([]uint16, error)
 	// CleanWait is how long a clean request waits for the place's job to
 	// finish cleaning up.
 	CleanWait time.Duration
@@ -253,6 +272,9 @@ type Server struct {
 }
 
 func NewServer(opts Options, host Host, log *slog.Logger) *Server {
+	if opts.protectRecords == nil {
+		opts.protectRecords = protectFile
+	}
 	if opts.NewSecret == nil {
 		opts.NewSecret = newPassword
 	}
@@ -399,7 +421,7 @@ func (s *Server) save(as []Account) error {
 	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
-	if err := protectFile(tmp); err != nil {
+	if err := s.opts.protectRecords(tmp); err != nil {
 		os.Remove(tmp)
 		return err
 	}
@@ -504,6 +526,19 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	req, err := readJobRequest(br)
 	if err != nil {
 		return s.refuse(out, err)
+	}
+	// Opt-in and verify the exact static dependency before any host work.
+	if req.Provider == jobProviderAccountMXC {
+		if s.opts.AccountMXCCheck == nil {
+			return s.refuse(out, errors.New("account-mxc is not enabled on this service"))
+		}
+		if err := s.opts.AccountMXCCheck(); err != nil {
+			return s.refuse(out, fmt.Errorf("account-mxc prerequisite: %w", err))
+		}
+		if req.Op == "probe" {
+			fmt.Fprintf(out, "%s %s account-mxc-experimental\n", serviceReady, version.Version)
+			return nil
+		}
 	}
 	switch req.Op {
 	case "probe":
@@ -630,7 +665,7 @@ func (s *Server) run(ctx context.Context, req JobRequest, out io.Writer, gone <-
 	if err := s.host.Prepare(a, files); err != nil {
 		return 0, fmt.Errorf("could not prepare %s: %w", name, err)
 	}
-	job, err := s.host.Start(a, password, []byte(req.Registration+"\n"), config.Share{Cores: req.Cores, MemoryMB: req.MemoryMB})
+	job, err := s.host.Start(a, password, []byte(req.Registration+"\n"), config.Share{Cores: req.Cores, MemoryMB: req.MemoryMB}, req.Provider)
 	wipe(password)
 	if err != nil {
 		return 0, fmt.Errorf("could not start the job as %s: %w", name, err)

@@ -122,6 +122,34 @@ func TestMachineAddRefusesMachinesThatCannotRunThePlaces(t *testing.T) {
 	}
 }
 
+// Intent: Podman is an explicit Linux-only provider. An older agent with no
+// Podman readiness, a rootful engine, or a non-Linux host must not be admitted.
+func TestMachineAddPodmanIsExplicitAndLinuxOnly(t *testing.T) {
+	m := config.Machine{Name: "podman-box", SSH: []string{"ci@podman-box"}}
+	for _, tc := range []struct {
+		os, readiness string
+		want          bool
+	}{
+		{"linux", "ok", true},
+		{"linux", "", false},
+		{"linux", "Podman engine is not rootless", false},
+		{"darwin", "ok", false},
+		{"windows", "ok", false},
+	} {
+		cfg := initialSetup(t)
+		pr := limaProbe
+		pr.OS, pr.Podman = tc.os, tc.readiness
+		err := addMachine(cfg, m, pr, placeOptions{Provider: config.ProviderPodman, Cores: 2, MemoryMB: 2048, Places: 1})
+		if tc.want {
+			if err != nil || len(cfg.Places()) != 1 || cfg.Places()[0].Provider != config.ProviderPodman {
+				t.Fatalf("Podman setup = %v, %v", cfg.Machines, err)
+			}
+		} else if err == nil || len(cfg.Machines) != 0 {
+			t.Fatalf("Podman place admitted %s/%q unexpectedly: %v", tc.os, tc.readiness, cfg.Machines)
+		}
+	}
+}
+
 func TestMachineAddGivesAMacNoMoreTartPlacesThanMacOSRunsVMs(t *testing.T) {
 	mac := config.Machine{Name: "mac", SSH: []string{"you@mac"}}
 	const image = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
@@ -206,6 +234,50 @@ func TestPoolImagesKeepThePlacesAndTheirShares(t *testing.T) {
 			if got := p.ImageFor(pool); got != want {
 				t.Errorf("place %s runs a %s job on %q, want %q", p.ID, pool, got, want)
 			}
+		}
+	}
+}
+
+func TestHostMXCExplicitAppleSiliconReady(t *testing.T) {
+	for _, tc := range []struct {
+		os, arch, ready string
+		ok              bool
+	}{
+		{"darwin", "arm64", "ok", true},
+		{"darwin", "arm64", "", false},
+		{"darwin", "amd64", "ok", false},
+		{"linux", "arm64", "ok", false},
+		{"windows", "amd64", "ok", false},
+	} {
+		cfg := initialSetup(t)
+		pr := macProbe
+		pr.OS, pr.Arch, pr.HostMXC = tc.os, tc.arch, tc.ready
+		err := addMachine(cfg, config.Machine{Name: "mac-mxc", SSH: []string{"ci@mac"}}, pr, placeOptions{Provider: config.ProviderHostMXC})
+		if (err == nil) != tc.ok {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		if tc.ok && (len(cfg.Machines) != 1 || len(cfg.Machines[0].Places) != 1 || cfg.Machines[0].Places[0].Provider != config.ProviderHostMXC) {
+			t.Fatal("explicit native provider did not preserve selection")
+		}
+	}
+}
+
+func TestAccountMXCExplicitWindowsReady(t *testing.T) {
+	for _, tc := range []struct {
+		os, arch, ready string
+		ok              bool
+	}{
+		{"windows", "amd64", "ok", true}, {"windows", "amd64", "", false},
+		{"windows", "arm64", "ok", false}, {"darwin", "arm64", "ok", false},
+	} {
+		cfg := initialSetup(t)
+		pr := agent.Probe{OS: tc.os, Arch: tc.arch, Cores: 8, MemoryMB: 16384, Account: "ok", AccountMXC: tc.ready}
+		err := addMachine(cfg, config.Machine{Name: "win-mxc", SSH: []string{"ci@win"}}, pr, placeOptions{Provider: config.ProviderAccountMXC, Places: 1})
+		if (err == nil) != tc.ok {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		if tc.ok && (len(cfg.Machines) != 1 || cfg.Machines[0].Places[0].Provider != config.ProviderAccountMXC) {
+			t.Fatal("wrong provider")
 		}
 	}
 }

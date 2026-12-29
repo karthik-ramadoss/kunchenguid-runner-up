@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -204,7 +206,184 @@ type winJob struct {
 	log       *slog.Logger
 }
 
-func (h *winHost) Start(a Account, password []uint16, input []byte, share config.Share) (r Running, err error) {
+// checkAccountMXCCacheACL accepts the existing service cache policy as a
+// semantic ACE set: SYSTEM/Administrators may administer; the batch-job group
+// has read/execute only. Unexpected principals or write bits fail closed.
+func checkAccountMXCCacheACL(sd *windows.SECURITY_DESCRIPTOR, group *windows.SID) error {
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return errors.New("missing account-mxc cache DACL")
+	}
+	system, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		return err
+	}
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return err
+	}
+	const readOnly = windows.ACCESS_MASK(0x1200a9)
+	var groupAccess windows.ACCESS_MASK
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			return err
+		}
+		if ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return errors.New("unexpected account-mxc cache ACE")
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if sid.Equals(system) || sid.Equals(admins) {
+			continue
+		}
+		if !sid.Equals(group) || ace.Mask & ^readOnly != 0 {
+			return errors.New("untrusted account-mxc cache access")
+		}
+		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE == 0 {
+			groupAccess |= ace.Mask
+		}
+	}
+	if groupAccess&readOnly != readOnly {
+		return errors.New("account-mxc cache not readable/executable by job group")
+	}
+	return nil
+}
+
+// checkAccountMXCBinary is the static service readiness check, repeated at
+// launch. It relies on prepare() establishing the existing protected root and
+// cache DACLs, verifies plain SYSTEM/Admin-owned ancestry and exact file bytes.
+func (h *winHost) checkAccountMXCBinary() error {
+	if runnerArch() != "x64" {
+		return errors.New("pinned account-mxc binary is x64 only")
+	}
+	root := jobsRoot()
+	cache := filepath.Join(root, "cache")
+	app := filepath.Join(cache, "wxc-exec.exe")
+	q, err := local(h.group)
+	if err != nil {
+		return err
+	}
+	group, _, _, err := windows.LookupSID("", q)
+	if err != nil {
+		return err
+	}
+	for _, p := range []string{root, cache, app} {
+		own, err := ownedBySystemAt(p)
+		if err != nil || !own {
+			return errors.New("account-mxc cache path is not service-owned")
+		}
+		p16, err := windows.UTF16PtrFromString(p)
+		if err != nil {
+			return err
+		}
+		attrs, err := windows.GetFileAttributes(p16)
+		if err != nil || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return errors.New("account-mxc cache path is not plain")
+		}
+		if p != app && attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			return errors.New("account-mxc cache ancestor is not a directory")
+		}
+		handle, err := open(p, windows.READ_CONTROL)
+		if err != nil {
+			return err
+		}
+		sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		windows.CloseHandle(handle)
+		if err != nil {
+			return err
+		}
+		if err := checkAccountMXCCacheACL(sd, group); err != nil {
+			return err
+		}
+	}
+	// Existing service setup owns and protects the cache from job-account writes.
+	// Reject absent, nonregular, reparse/symlink, or wrong-byte binaries; never
+	// fall back to an account-only run. The exact cache placement still requires
+	// verification when this held mode is deployed.
+	info, err := os.Lstat(app)
+	if err != nil {
+		return err
+	}
+	path16, err := windows.UTF16PtrFromString(app)
+	if err != nil {
+		return err
+	}
+	attrs, err := windows.GetFileAttributes(path16)
+	if err != nil || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || !info.Mode().IsRegular() || info.Size() != accountMXCBinarySize {
+		return errors.New("account-mxc binary is not the pinned regular file")
+	}
+	binary, err := os.Open(app)
+	if err != nil {
+		return err
+	}
+	defer binary.Close()
+	opened, err := binary.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return errors.New("account-mxc binary changed before verification")
+	}
+	sum := sha256.New()
+	n, err := io.Copy(sum, binary)
+	if err != nil || n != accountMXCBinarySize || hex.EncodeToString(sum.Sum(nil)) != accountMXCBinarySHA256 {
+		return errors.New("account-mxc binary does not match the pinned source build")
+	}
+	return nil
+}
+
+// prepareAccountMXCStart derives the application and policy only from the
+// service's fixed cache layout and its own executable. Requests cannot name
+// alternate launchers. This source seam remains held by Server.Serve until
+// explicit service opt-in and static dependency verification. Nothing writes a JIT token here.
+func (h *winHost) prepareAccountMXCStart(a Account) (accountMXCStartSpec, error) {
+	if runnerArch() != "x64" {
+		return accountMXCStartSpec{}, errors.New("pinned account-mxc binary is x64 only")
+	}
+	root := jobsRoot()
+	program, err := os.Executable()
+	if err != nil {
+		return accountMXCStartSpec{}, err
+	}
+	spec, err := makeAccountMXCStartSpec(root, h.folder(a), h.powershell, filepath.Join(root, "cache", runnerZipName("x64")), program, os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)"), false)
+	if err != nil {
+		return accountMXCStartSpec{}, err
+	}
+	if err := h.checkAccountMXCBinary(); err != nil {
+		return accountMXCStartSpec{}, err
+	}
+	// Job folder was created exclusively by Prepare and no account process is
+	// running yet. Exclusive create avoids replacing a preexisting file.
+	policy, err := os.OpenFile(spec.PolicyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return accountMXCStartSpec{}, err
+	}
+	written, writeErr := policy.Write(spec.Policy)
+	closeErr := policy.Close()
+	if writeErr != nil {
+		return accountMXCStartSpec{}, writeErr
+	}
+	if written != len(spec.Policy) {
+		return accountMXCStartSpec{}, io.ErrShortWrite
+	}
+	if closeErr != nil {
+		return accountMXCStartSpec{}, closeErr
+	}
+	// The fresh account may read, not edit, this service-owned single-use policy.
+	if err := setDACL(spec.PolicyPath, fmt.Sprintf("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;%s)", a.SID)); err != nil {
+		return accountMXCStartSpec{}, err
+	}
+	return spec, nil
+}
+
+func (h *winHost) Start(a Account, password []uint16, input []byte, share config.Share, provider string) (r Running, err error) {
+	application, commandLine := h.powershell, jobCommandLine(h.powershell, h.folder(a))
+	if provider == jobProviderAccountMXC {
+		spec, err := h.prepareAccountMXCStart(a)
+		if err != nil {
+			return nil, err
+		}
+		application, commandLine = spec.Application, spec.CommandLine
+	} else if provider != "" {
+		return nil, errors.New("unsupported account job provider")
+	}
 	j := &winJob{log: h.log.With("account", a.Name)}
 	defer func() {
 		if err != nil {
@@ -274,8 +453,8 @@ func (h *winHost) Start(a Account, password []uint16, input []byte, share config
 	si.StdInput, si.StdOutput, si.StdErr = childIn, childOut, childOut
 
 	dir := h.folder(a)
-	app, _ := windows.UTF16PtrFromString(h.powershell)
-	cmd, _ := windows.UTF16PtrFromString(jobCommandLine(h.powershell, dir))
+	app, _ := windows.UTF16PtrFromString(application)
+	cmd, _ := windows.UTF16PtrFromString(commandLine)
 	cwd, _ := windows.UTF16PtrFromString(dir)
 	var pi windows.ProcessInformation
 	flags := uint32(createSuspended | createNoWindow | windows.CREATE_UNICODE_ENVIRONMENT | windows.EXTENDED_STARTUPINFO_PRESENT)

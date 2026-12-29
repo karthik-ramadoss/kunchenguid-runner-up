@@ -128,6 +128,10 @@ func (appleContainerProvider) launch(a *AgentRun) runnerLaunch {
 // An account job's hook is a PowerShell script in its folder: the runner
 // runs a .ps1 hook with pwsh, or powershell without it. The service, not the
 // agent, writes it, with a.Self the service's own program.
+func (accountMXCProvider) launch(a *AgentRun) runnerLaunch {
+	return (accountProvider{}).launch(a)
+}
+
 func (accountProvider) launch(a *AgentRun) runnerLaunch {
 	return a.launch(`$dir\`+guardFile, accountGuardScript(a.Self))
 }

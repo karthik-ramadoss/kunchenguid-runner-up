@@ -1,0 +1,88 @@
+--- a/src/mxc-sdk/src/backends/seatbelt/common/profile_builder.rs
++++ b/src/mxc-sdk/src/backends/seatbelt/common/profile_builder.rs
+@@ -47,6 +47,8 @@
+     pub readonly_paths: Vec<String>,
+     pub readwrite_paths: Vec<String>,
+     pub denied_paths: Vec<String>,
++    /// Exact existing directory ancestors only, opt-in Runner-Up lane.
++    pub cwd_ancestor_list_paths: Vec<String>,
+     pub developer_dir: Option<String>,
+     pub user_keychains: Option<String>,
+     /// Per-run log tag; required when `seatbelt.captureDenials` is set.
+@@ -184,6 +186,12 @@
+     let resolved = ResolvedPaths::from_inputs(inputs);
+     let plan = resolve_path_plan(&resolved.readwrite, &resolved.readonly, &[]);
+     write_filesystem_allow(&mut out, FS_ALLOW_SECTION, &plan);
++    // A native GitHub runner checks directory enumeration up its entire cwd
++    // hierarchy. Literal read-data permits immediate entries only, not files
++    // below those directories. Explicit policy denies are still emitted last.
++    for path in &inputs.cwd_ancestor_list_paths {
++        let _ = writeln!(out, "(allow file-read-data (literal {}))", quote_scheme(path));
++    }
+     write_keychain_rules(&mut out, request, inputs.user_keychains.as_deref())?;
+     write_gui_filesystem_rules(&mut out, request);
+     let granted = setting_write_folders(request, inputs.user_keychains.as_deref());
+@@ -2321,6 +2329,7 @@
+             readonly_paths: vec!["/prepared/readonly".into()],
+             readwrite_paths: vec!["/prepared/readwrite".into()],
+             denied_paths: vec!["/prepared/denied".into()],
++            cwd_ancestor_list_paths: Vec::new(),
+             developer_dir: Some("/Applications/ProfileTest.app".into()),
+             user_keychains: Some("/Users/prepared/Library/Keychains".into()),
+             capture_tag: None,
+--- a/src/mxc-sdk/src/backends/seatbelt/common/profile_preparation.rs
++++ b/src/mxc-sdk/src/backends/seatbelt/common/profile_preparation.rs
+@@ -31,6 +31,14 @@
+     let denied_paths = resolve_all(&request.policy.denied_paths)?;
+     let readonly_paths = resolve_all(&request.policy.readonly_paths)?;
+     let readwrite_paths = resolve_all(&request.policy.readwrite_paths)?;
++    // This private executor derivative is used by Runner-Up, which opts in
++    // via its controlled OUTER environment (never the sandboxed job env).
++    // Stable public configuration is unchanged; normal MXC calls get no grant.
++    let cwd_ancestor_list_paths = if std::env::var("MXC_RUNNER_UP_CWD_ANCESTORS").as_deref() == Ok("1") {
++        resolve_cwd_ancestor_list_paths(&request.working_directory, &readwrite_paths, &readonly_paths, &denied_paths)?
++    } else {
++        Vec::new()
++    };
+     let user_keychains = if request.seatbelt.as_ref().is_some_and(|c| c.keychain_access) {
+         let home = std::env::var("HOME").map_err(|_| {
+             ProfileError::Host(
+@@ -48,10 +56,38 @@
+         readonly_paths,
+         readwrite_paths,
+         denied_paths,
++        cwd_ancestor_list_paths,
+         developer_dir,
+         user_keychains,
+         capture_tag: None,
+     })
++}
++
++/// No arbitrary path inputs: derive literal read-data grants only from the
++/// explicit, existing, already-granted physical working directory.
++fn resolve_cwd_ancestor_list_paths(
++    cwd: &str,
++    readwrite: &[String],
++    readonly: &[String],
++    denied: &[String],
++) -> Result<Vec<String>, ProfileError> {
++    let dir = Path::new(cwd);
++    let invalid = || ProfileError::Policy("Runner-Up ancestor listing requires an explicit canonical granted directory".into());
++    if !dir.is_absolute() || fs::canonicalize(dir).map_err(|_| invalid())? != dir || !dir.is_dir() {
++        return Err(invalid());
++    }
++    if !readwrite.iter().chain(readonly).any(|p| dir.starts_with(Path::new(p))) {
++        return Err(invalid());
++    }
++    // Denied directories must never be reopened, including by a more specific
++    // literal allow rule. Reject if cwd or any ancestor intersects a deny.
++    if dir.ancestors().any(|ancestor| denied.iter().any(|p| ancestor.starts_with(Path::new(p)))) {
++        return Err(ProfileError::Policy("Runner-Up ancestor listing intersects deniedPaths".into()));
++    }
++    dir.ancestors().skip(1).map(|ancestor| {
++        if !ancestor.is_dir() { return Err(invalid()); }
++        ancestor.to_str().map(str::to_owned).ok_or_else(invalid)
++    }).collect()
+ }
+ 
+ fn resolve_all(paths: &[String]) -> Result<Vec<String>, ProfileError> {

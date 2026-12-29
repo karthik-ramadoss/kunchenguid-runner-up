@@ -24,11 +24,24 @@ func TestEveryPlaceStartsItsRunnerWithTheForkGuardUnlessForksAreAllowed(t *testi
 		config.ProviderDocker: func(a *AgentRun, l runnerLaunch) string {
 			return strings.Join(dockerArgs(a, l, filepath.Join(a.Dir(), "fork-guard.sh")), "\n")
 		},
+		config.ProviderPodman: func(a *AgentRun, l runnerLaunch) string {
+			return strings.Join(dockerArgs(a, l, filepath.Join(a.Dir(), "fork-guard.sh")), "\n")
+		},
+		config.ProviderHostMXC: func(a *AgentRun, l runnerLaunch) string {
+			request, err := mxcRequest(hostMXCProvider{}.jobDir(a), l, "synthetic")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(request)
+		},
 		config.ProviderHost: func(a *AgentRun, l runnerLaunch) string {
 			return strings.Join(hostEnv(os.Environ(), l, "", filepath.Join(a.Dir(), "tool-cache")), "\n")
 		},
 		config.ProviderKVM:  func(a *AgentRun, l runnerLaunch) string { return kvmScript(l) },
 		config.ProviderTart: func(a *AgentRun, l runnerLaunch) string { return tartScript(l) },
+		config.ProviderAccountMXC: func(a *AgentRun, l runnerLaunch) string {
+			return string(accountJobFiles(`C:\runner-up\cache\actions-runner-win-x64-2.338.1.zip`, runnerWindowsSHA256["x64"], a.Self, JobRequest{Cores: a.Cores, MemoryMB: a.MemoryMB, AllowForks: a.AllowForks})[startFile])
+		},
 		config.ProviderAccount: func(a *AgentRun, l runnerLaunch) string {
 			return string(accountJobFiles(`C:\runner-up\cache\actions-runner-win-x64-2.338.1.zip`, runnerWindowsSHA256["x64"], a.Self,
 				JobRequest{Cores: a.Cores, MemoryMB: a.MemoryMB, AllowForks: a.AllowForks})[startFile])

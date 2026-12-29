@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kunchenguid/runner-up/internal/agent"
 	"github.com/kunchenguid/runner-up/internal/config"
 )
 
@@ -109,5 +110,27 @@ func TestPlaceWhoseRunnerFailsToStartRests(t *testing.T) {
 	h.round()
 	if got := h.placed()["box-1"]; got == "" {
 		t.Fatal("box-1 is still free a minute after its first failure since a runner started there")
+	}
+}
+
+func TestHostMXCListenerTerminatedBackoffClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider   string
+		gotJob, stopping bool
+		code             int
+		terminated, want bool
+	}{
+		{"masked native startup failure", config.ProviderHostMXC, false, false, agent.ExitDone, true, true},
+		{"normal no-assignment", config.ProviderHostMXC, false, false, agent.ExitDone, false, false},
+		{"intentional stop", config.ProviderHostMXC, false, true, agent.ExitDone, true, false},
+		{"job reached runner", config.ProviderHostMXC, true, false, agent.ExitDone, true, false},
+		{"other provider unchanged", config.ProviderDocker, false, false, agent.ExitDone, true, false},
+		{"ordinary explicit failure", config.ProviderDocker, false, false, agent.ExitFailed, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := placeStartFailed(tc.provider, tc.gotJob, tc.stopping, tc.code, tc.terminated); got != tc.want {
+				t.Fatalf("classified %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

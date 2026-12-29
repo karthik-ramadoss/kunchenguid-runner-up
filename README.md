@@ -14,7 +14,7 @@ You have spare machines: a Linux box, a Mac, a Windows PC. Yet your GitHub Actio
 jobs wait in line for hosted runners, or burn a hole in your wallet.
 
 runner-up self-hosts GitHub Actions runners across your machines. Each job gets a 
-Docker container or KVM virtual machine on Linux, a fresh tart clone of a
+Docker or rootless Podman container or KVM virtual machine on Linux, a fresh tart clone of a
 macOS image or a fresh Linux guest from Apple's container tool on a Mac, or a
 fresh Windows account or Hyper-V virtual machine on
 Windows, which is removed when the job ends. A place can also run its jobs on
@@ -65,8 +65,8 @@ https://raw.githubusercontent.com/kunchenguid/runner-up/main/README.md
 
 This machine is the coordinator. Ask me which repositories or organization
 to serve, each machine to run jobs on (its SSH address and the kind of
-places it should have: Docker, KVM or host on Linux; tart, Apple container
-or host on a Mac; account or Hyper-V on Windows), and a pool label for each
+places it should have: Docker, rootless Podman, KVM or host on Linux; tart, Apple container
+or host on a Mac, or opt-in host-mxc for trusted native jobs; account or Hyper-V on Windows, or opt-in account-mxc for trusted native jobs), and a pool label for each
 kind of machine. A pool is the label workflows ask for in runs-on; separate
 pools keep a Linux job off a Mac or a Windows machine.
 
@@ -185,7 +185,7 @@ The agent needs none of these, so machines may run Windows.
 | Word | Meaning |
 | --- | --- |
 | **setup** | the setup file: a JSON file naming the repositories, pools, machines and places to serve. `init` and `machine add` write it, and you may edit it (see [Setup file](#setup-file)) |
-| **place** | where one job runs at a time on a machine: a Docker container, a KVM, tart or Hyper-V virtual machine, an Apple container guest, a Windows account, or the machine itself (a host place). Each job gets a fresh one, except on a host place |
+| **place** | where one job runs at a time on a machine: a Docker or rootless Podman container, a KVM, tart or Hyper-V virtual machine, an Apple container guest, a Windows account, or the machine itself (a host place). Each job gets a fresh one, except on a host place |
 | **pool** | a label jobs ask for in `runs-on`. Each place serves one or more pools, and a pool may set the cores and memory each of its jobs reserves |
 | **room** | cores and memory set aside. A machine keeps room for its owner (1 core and 1024 MB by default), and the first-ranked job waiting only for cores or memory keeps room on one machine until it fits |
 | **rest** | a machine whose agent cannot be reached rests: its places take no job until the agent answers again (see [When a machine is down](#when-a-machine-is-down)). A place whose runner fails to start rests for a while (see [When a place fails to start](#when-a-place-fails-to-start)) |
@@ -203,6 +203,7 @@ runner-up is young. Read this before you trust it with your jobs.
 - **Proven with real jobs:** Docker and KVM places on Linux, tart and host
   places on a Mac, a job running on through a coordinator restart, and a
   crashed place's cleanup.
+- **Podman places (experimental):** the provider adapter passes synthetic tests, and a local rootless Podman engine has passed an offline stdin/cleanup smoke. One connected trusted private GitHub Actions job passed registration, execution and cleanup; broader production workloads remain unqualified.
 - **Proven only in part:** Hyper-V places have run only a check's test jobs,
   not yet anyone's daily work, and their Windows guests pass their tests on
   Windows but have not yet run a real job. Apple container places have run the runner
@@ -213,7 +214,7 @@ runner-up is young. Read this before you trust it with your jobs.
 - **Order rules** are proven by tests that replay GitHub's recorded scale set
   messages. Within one pool of one repository GitHub picks which job a runner
   takes, so the order there is only close (see [Order rules](#order-rules)).
-- **Experimental:** Hyper-V places, Apple container places, Windows account
+- **Experimental:** Podman places, Hyper-V places, Apple container places, Windows account
   places, [borrowing a virtual Mac](#borrowing-a-virtual-mac) and
   [draining places](#draining-places). They may still change between
   releases.
@@ -291,6 +292,10 @@ On each machine (Linux on x86-64 or arm64, or a Mac), for the provider its
 places use:
 
 - **Docker places:** Docker, with the SSH user in the `docker` group.
+- **Podman places** (experimental, Linux only): local rootless Podman for the
+  SSH user. Select `--provider podman` explicitly. The agent rejects a non-Linux
+  or non-rootless engine and forces local mode; Docker remains the default.
+  Qualify isolated network access for GitHub jobs before using this lane.
 - **KVM places:** `/dev/kvm` usable by the SSH user (the `kvm` group),
   `qemu-system-x86_64` or `qemu-system-aarch64`, `qemu-img`, and on arm64 the
   UEFI firmware (`qemu-efi-aarch64`). You also need a cloud image with
@@ -312,6 +317,29 @@ places use:
   GitHub's runner itself need not be in the image; the guest downloads the
   pinned runner. The runner gets what the image sets in `/etc/environment`,
   as on a Hyper-V place.
+- **host-mxc places** (experimental; Apple Silicon Mac): explicitly choose
+  `--provider host-mxc`, with no image or external tool cache. Requires the
+  exact source-built Microsoft MXC executor from commit
+  [4fc94718fdc1233229be5c2b206a7bed4fff27f8](https://github.com/microsoft/mxc/commit/4fc94718fdc1233229be5c2b206a7bed4fff27f8)
+  (PR #1973), plus the local literal-directory ancestor listing patch
+  SHA-256 `14c62bc1746b4fd53c9d2b4dd5078056b1cad857da80fabb1c56ee5bd838bebb`,
+  Rust 1.93.0, arm64 artifact SHA-256
+  `ea00160d1cfb07bc0a8d025a15df6b0cb235d7d447cd746b231f94bdd4406ae2`
+  installed on the CI user's PATH as an owner-owned, regular executable not
+  writable by other users, under trusted owner/root-owned directories (system
+  root-owned sticky temporary ancestors are allowed). The signed v1.3.0 release lacks the qualified
+  cancellation fix and is not accepted. The source build is ad-hoc signed;
+  the exact digest is required, not a vendor signature. It uses per-job
+  directories, no caller environment inheritance, no general Keychain or GUI
+  grant; exact system SecurityServer and trustd.agent lookups permit normal
+  TLS validation, not verification bypass. SecurityServer also serves
+  legacy file-based keychains, so only a dedicated credential-free CI user
+  is eligible; do not claim absolute Keychain isolation. Broad outbound
+  network access remains permitted; incoming and host-loopback access
+  are denied. Trusted private workflows only: no fork jobs or multi-tenant
+  isolation claim. Offline synthetic runner lifecycle and one connected trusted private GitHub
+  Actions native ARM64 compile/file-lifecycle job passed. No fallback; broader
+  workloads and a standing coordinator remain outside this qualification.
 - **host places** (Linux or a Mac): nothing more. The job runs as the SSH user
   (see [Trade-offs](#trade-offs)).
 
@@ -321,6 +349,24 @@ On each Windows machine (Windows 10, 11 or Server 2019 and later, x86-64):
 - **Account places** (experimental): nothing more. Each job runs as a fresh standard account
   that runner-up's Windows service makes, contains to the place's cores and
   memory, and deletes afterwards.
+- **account-mxc places** (experimental; Windows x64 with native ProcessContainer):
+  explicitly choose `--provider account-mxc` and keep fork jobs disabled.
+  The existing service's protected `service.json` must explicitly set
+  `"accountMXC": true`; the exact service-owned cache executor is
+  `wxc-exec.exe`, built from Microsoft MXC v1.3.0
+  [6ed7dd96129b1acce9abcf612a353e5ef93cf20c](https://github.com/microsoft/mxc/commit/6ed7dd96129b1acce9abcf612a353e5ef93cf20c)
+  with telemetry routing disabled, SHA-256
+  `30ba6c4ef5624238942b42c2052d4ca3280ff0e5a0df6eb889c712abeef34e37`.
+  Static readiness checks the explicit opt-in and protected exact executable,
+  not an actual enrolled runner. The existing account lifecycle and Job
+  Object own cleanup, with native containment and inherited JIT stdin.
+  Broad outbound network access; no per-destination allowlist.
+  No image, no fallback and no public-fork or untrusted-workflow claim.
+  Offline ordinary-user nested ProcessContainer synthetic runner staging
+  passed; actual service-owned disposable-account launch failed with
+  `STATUS_DLL_INIT_FAILED` (0xC0000142). Do not enable this provider for
+  production; ordinary account places remain the default and connected
+  Windows jobs are not qualified.
 - **Hyper-V places** (experimental): Hyper-V, and a base disk for the job VMs: an Ubuntu cloud
   image converted to VHDX, such as with `qemu-img` on any machine:
 
@@ -366,8 +412,8 @@ machine needs one step first (see [Windows machines](#windows-machines)).
 `machine add` reaches the machine over SSH. It copies runner-up there (to
 `~/.local/bin`) when it is missing, reads the machine's cores and memory, and
 checks that its provider works: Docker by default on Linux, tart on a Mac, or
-the one `--provider` names (`docker`, `kvm`, `tart`, `host` or, on a Mac,
-`container` with `--image`). For Apple container places it checks that the
+the one `--provider` names (`docker`, `podman`, `kvm`, `tart`, `host` or, on a Mac,
+`host-mxc` with its exact executor, or `container` with `--image`). For Apple container places it checks that the
 container tool is installed and its service answers, but not the image; see
 [What you need](#what-you-need). It copies itself only to a
 machine of its own system and architecture; for another,
@@ -389,7 +435,7 @@ places with nothing else running, see [Draining places](#draining-places).
 
 ### Windows machines
 
-> **Experimental.** Account and Hyper-V places have not yet run anyone's daily
+> **Experimental.** Account, account-mxc and Hyper-V places have not yet run anyone's daily
 > work (see [Status](#status)).
 
 On the Windows machine, in a terminal opened with **Run as administrator**, run
@@ -1017,18 +1063,19 @@ cannot read. It allows every other job from the repository itself. Set
 
 ## Trade-offs
 
-- **Docker places share the machine's kernel.** A job that escapes its
-  container reaches the machine. Use KVM places for code you trust less.
-- **The runner image needs `/home/runner/run.sh` and `/bin/sh`.** Docker
-  places use GitHub's runner image, `ghcr.io/actions/actions-runner`, by
+- **Docker and Podman places share the machine's kernel.** A job that escapes
+  its container reaches the machine. Rootless Podman reduces host privilege
+  but is not VM isolation; use only trusted jobs in this experimental lane.
+- **The runner image needs `/home/runner/run.sh` and `/bin/sh`.** Docker and
+  Podman places use GitHub's runner image, `ghcr.io/actions/actions-runner`, by
   default. Another image must keep the runner at that path and a shell at
   `/bin/sh`: the container's shell reads the registration from its standard
-  input and hands it to the runner, so `docker inspect` never shows it.
+  input and hands it to the runner, so neither `docker inspect` nor `podman inspect` shows it.
 - **KVM places can reach the machine's loopback.** A KVM place uses QEMU's
   user networking. Through it, a job can reach services the machine listens
   on at 127.0.0.1, at the address 10.0.2.2. Keep such services behind their
   own sign-in on machines with KVM places.
-- **Every place but a Docker place downloads the runner.** Each machine
+- **Every place but a Docker or Podman place downloads the runner.** Each machine
   downloads the runner release once, checks it against a pinned checksum, and
   keeps it; a Hyper-V VM or an Apple container guest downloads and checks it
   afresh for each job. The version is pinned (2.338.1), and runners never

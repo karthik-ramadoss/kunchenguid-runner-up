@@ -24,6 +24,8 @@ const (
 	// ProviderDocker runs each job in a new container of a runner image,
 	// removed after the job.
 	ProviderDocker = "docker"
+	// ProviderPodman runs each job in a new local rootless Podman container on Linux.
+	ProviderPodman = "podman"
 	// ProviderKVM runs each job in a new KVM virtual machine on a copy-on-write
 	// disk over a base cloud image, deleted after the job.
 	ProviderKVM = "kvm"
@@ -33,10 +35,14 @@ const (
 	// ProviderHost runs each job on the machine itself, as the agent's user, in
 	// a runner folder made for the job and removed after it.
 	ProviderHost = "host"
+	// ProviderHostMXC runs a trusted job in a native macOS Seatbelt sandbox.
+	ProviderHostMXC = "host-mxc"
 	// ProviderAccount runs each job on a Windows machine itself, as a fresh
 	// standard account runner-up's Windows service makes for the job and
 	// deletes after it.
 	ProviderAccount = "account"
+	// ProviderAccountMXC uses the existing disposable account service with an explicit native MXC route.
+	ProviderAccountMXC = "account-mxc"
 	// ProviderHyperV runs each job in a new Hyper-V virtual machine on a
 	// Windows machine, Linux or Windows as the place's Guest says, on a
 	// differencing disk over a base disk image, deleted after the job.
@@ -48,10 +54,10 @@ const (
 )
 
 // Providers are every provider's name.
-var Providers = []string{ProviderDocker, ProviderKVM, ProviderTart, ProviderHost, ProviderAccount, ProviderHyperV, ProviderContainer}
+var Providers = []string{ProviderDocker, ProviderPodman, ProviderKVM, ProviderTart, ProviderHost, ProviderHostMXC, ProviderAccount, ProviderAccountMXC, ProviderHyperV, ProviderContainer}
 
 // WindowsProviders run on Windows machines, and only there.
-var WindowsProviders = []string{ProviderAccount, ProviderHyperV}
+var WindowsProviders = []string{ProviderAccount, ProviderAccountMXC, ProviderHyperV}
 
 // The systems a Hyper-V place's virtual machine runs (Place.Guest).
 const (
@@ -478,6 +484,9 @@ func (c *Config) Validate() error {
 			if !slices.Contains(Providers, p.Provider) {
 				return fmt.Errorf("place %q: provider must be one of %v", p.ID, Providers)
 			}
+			if (p.Provider == ProviderHostMXC || p.Provider == ProviderAccountMXC) && c.AllowForkPullRequests {
+				return fmt.Errorf("place %q: %s does not admit fork jobs", p.ID, p.Provider)
+			}
 			if win := slices.Contains(WindowsProviders, p.Provider); win != m.Windows() {
 				if win {
 					return fmt.Errorf("place %q: %s places run only on Windows machines", p.ID, p.Provider)
@@ -639,12 +648,16 @@ func checkImage(provider, image string) error {
 		return fmt.Errorf("a KVM place needs the absolute path of its base disk image on the machine")
 	case provider == ProviderTart && (image == "" || strings.ContainsAny(image, " \t\n")):
 		return fmt.Errorf("a tart place needs the tart image it clones, such as ghcr.io/cirruslabs/macos-sequoia-base:latest")
+	case provider == ProviderHostMXC && image != "":
+		return fmt.Errorf("a host-mxc place runs natively and takes no image")
 	case provider == ProviderHost && image != "":
 		return fmt.Errorf("a host place runs on the machine itself and takes no image")
 	case provider == ProviderHyperV && !winAbs.MatchString(image):
 		return fmt.Errorf(`a Hyper-V place needs the full path of its base disk image on the machine, such as C:\runner-up\noble.vhdx`)
 	case provider == ProviderContainer && (image == "" || strings.ContainsAny(image, " \t\n")):
 		return fmt.Errorf("an Apple container place needs the image its guests start from, such as runner-up-linux:latest")
+	case provider == ProviderAccountMXC && image != "":
+		return fmt.Errorf("an account-mxc place runs natively and takes no image")
 	case provider == ProviderAccount && image != "":
 		return fmt.Errorf("an account place runs on the machine itself and takes no image")
 	}

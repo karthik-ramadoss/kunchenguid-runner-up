@@ -45,6 +45,8 @@ const (
 type serviceSettings struct {
 	// User is the runner account.
 	User string `json:"user"`
+	// Experimental local owner opt-in; false/missing preserves account jobs.
+	AccountMXC bool `json:"accountMXC,omitempty"`
 }
 
 // stateDir holds the service's settings, the account record and the log.
@@ -236,8 +238,12 @@ func (h *handler) Execute(_ []string, requests <-chan svc.ChangeRequest, status 
 	}
 	restart := make(chan string, 1)
 	update := func(v string, archive []byte) error { return installService(log, self, v, archive, restart) }
+	var checkMXC func() error
+	if settings.AccountMXC {
+		checkMXC = host.checkAccountMXCBinary
+	}
 	server := NewServer(Options{Records: filepath.Join(stateDir(), "job-accounts.json"), Files: files,
-		Update: update, Platform: release.Platform("windows", runtime.GOARCH), Keys: release.SigningKeys()}, host, log)
+		AccountMXCCheck: checkMXC, Update: update, Platform: release.Platform("windows", runtime.GOARCH), Keys: release.SigningKeys()}, host, log)
 	// After a restart or a power cut, delete whatever a cut-off job left
 	// before taking another.
 	if err := server.Sweep(""); err != nil {

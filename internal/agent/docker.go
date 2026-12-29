@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -18,7 +20,51 @@ const DefaultDockerImage = "ghcr.io/actions/actions-runner:" + runnerVersion
 
 // dockerProvider runs each job in a new container, removed after the job. The
 // container is the place: one runner, one job, nothing kept.
-type dockerProvider struct{}
+type dockerProvider struct{ podman bool }
+
+func (p dockerProvider) executable() string {
+	if p.podman {
+		return "podman"
+	}
+	return "docker"
+}
+
+// commandArgs pins Podman to the local engine even if a remote default is configured.
+func (p dockerProvider) commandArgs(args ...string) []string {
+	if p.podman {
+		return append([]string{"--remote=false"}, args...)
+	}
+	return args
+}
+
+// removePodman removes only a container marked as belonging to this place.
+// Remove the inspected immutable ID, never the name, which may be reused.
+func (p dockerProvider) removePodman(ctx context.Context, place string) error {
+	name := containerName(place)
+	out, err := exec.CommandContext(ctx, p.executable(), p.commandArgs("container", "exists", name)...).CombinedOutput()
+	if err != nil {
+		if ExitCode(err) == 1 {
+			return nil // documented absent result
+		}
+		return fmt.Errorf("podman container exists: %s", FirstLine(string(out), err))
+	}
+	out, err = exec.CommandContext(ctx, p.executable(), p.commandArgs("container", "inspect", "--format", `{{.Id}} {{index .Config.Labels "runner-up.place"}}`, name)...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("podman container inspect: %s", FirstLine(string(out), err))
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) != 2 || fields[1] != place || len(fields[0]) != 64 {
+		return fmt.Errorf("podman refuses to remove a container not owned by place %s", place)
+	}
+	if _, err := hex.DecodeString(fields[0]); err != nil {
+		return fmt.Errorf("podman refuses to remove a container with invalid ID for place %s", place)
+	}
+	out, err = exec.CommandContext(ctx, p.executable(), p.commandArgs("rm", "-f", "--ignore", fields[0])...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("podman rm: %s", FirstLine(string(out), err))
+	}
+	return nil
+}
 
 func containerName(place string) string { return "runner-up-" + place }
 
@@ -29,6 +75,17 @@ func containerName(place string) string { return "runner-up-" + place }
 const dockerEntry = `read -r ` + registrationVar + ` && export ` + registrationVar + ` && exec "$@"`
 
 func (p dockerProvider) run(ctx context.Context, a *AgentRun, jit string, out io.Writer) error {
+	if p.podman {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if status := p.ready(); status != "ok" {
+			return fmt.Errorf("podman: %s", status)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	l := p.launch(a)
 	hook := filepath.Join(a.Dir(), "fork-guard.sh")
 	if l.Hook != "" {
@@ -36,24 +93,42 @@ func (p dockerProvider) run(ctx context.Context, a *AgentRun, jit string, out io
 			return err
 		}
 	}
-	cmd := exec.Command("docker", dockerArgs(a, l, hook)...)
+	cmd := exec.Command(p.executable(), p.commandArgs(dockerArgs(a, l, hook)...)...)
 	cmd.Stdin = strings.NewReader(jit + "\n")
 	cmd.Stdout, cmd.Stderr = out, out
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("docker: %w", err)
+	if p.podman {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("%s: %w", p.executable(), err)
+	}
+	var stopErr error
 	stop := func() {
 		c, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		exec.CommandContext(c, "docker", "rm", "-f", containerName(a.Place)).Run()
+		if p.podman {
+			stopErr = p.removePodman(c, a.Place)
+		} else {
+			exec.CommandContext(c, "docker", "rm", "-f", containerName(a.Place)).Run()
+		}
 	}
 	err := waitOrStop(ctx, cmd, stop, time.Minute)
 	if ctx.Err() != nil {
-		return nil
+		if p.podman {
+			// A cancel may arrive before the container exists. Once the local
+			// engine command has ended, repeat ownership-safe removal to catch
+			// a container created after the first stop check.
+			c, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			return errors.Join(stopErr, p.removePodman(c, a.Place))
+		}
+		return stopErr
 	}
 	if code := ExitCode(err); code == 125 {
 		// docker's own failure, such as a missing image: no runner ran.
-		return fmt.Errorf("docker could not start the container")
+		return fmt.Errorf("%s could not start the container", p.executable())
 	}
 	return nil
 }
@@ -79,7 +154,13 @@ func dockerArgs(a *AgentRun, l runnerLaunch, hook string) []string {
 	return append(args, "--entrypoint", "/bin/sh", image, "-c", dockerEntry, "runner-up", "/home/runner/run.sh")
 }
 
-func (dockerProvider) clean(ctx context.Context, a *AgentRun) error {
+func (p dockerProvider) clean(ctx context.Context, a *AgentRun) error {
+	if p.podman {
+		if status := p.ready(); status != "ok" {
+			return fmt.Errorf("podman: %s", status)
+		}
+		return p.removePodman(ctx, a.Place)
+	}
 	out, err := exec.CommandContext(ctx, "docker", "rm", "-f", containerName(a.Place)).CombinedOutput()
 	if err != nil && !strings.Contains(string(out), "No such container") {
 		return fmt.Errorf("docker rm: %s", FirstLine(string(out), err))

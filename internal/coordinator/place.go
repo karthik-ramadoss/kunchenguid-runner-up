@@ -325,6 +325,8 @@ func (r *placeRunner) watch(ctx context.Context, cmd *exec.Cmd, jit string) int 
 	go io.WriteString(stdin, jit+"\n")
 	started := make(chan struct{})
 	scanned := make(chan struct{})
+	// Written only by the scanner; read after scanned closes.
+	listenerTerminated := false
 	go func() {
 		defer close(scanned)
 		once := sync.Once{}
@@ -333,6 +335,9 @@ func (r *placeRunner) watch(ctx context.Context, cmd *exec.Cmd, jit string) int 
 		for sc.Scan() {
 			line := sc.Text()
 			fmt.Fprintln(os.Stdout, line)
+			if line == runnerListenerTerminated {
+				listenerTerminated = true
+			}
 			if text, ok := strings.CutPrefix(line, agent.UsagePrefix); ok {
 				if usage, valid := agent.ParseUsage(text); valid {
 					if err := config.WriteJSON(filepath.Join(r.cfg.PlaceDir(r.p.ID), "usage.json"), usage); err != nil {
@@ -379,7 +384,7 @@ func (r *placeRunner) watch(ctx context.Context, cmd *exec.Cmd, jit string) int 
 			switch {
 			case code == sshFailed && !r.cfg.Machine(r.p.Machine).Local():
 				r.markUnreachable()
-			case !gotJob && code == agent.ExitFailed && !stopping:
+			case placeStartFailed(r.p.Provider, gotJob, stopping, code, listenerTerminated):
 				r.markStartFailed()
 			}
 			if !gotJob {
@@ -400,6 +405,18 @@ func (r *placeRunner) watch(ctx context.Context, cmd *exec.Cmd, jit string) int 
 			kill = nil
 		}
 	}
+}
+
+// GitHub Actions runner v2.338.1 run-helper.sh.template translates a
+// terminated listener (exit 1) into exit 0. The host-mxc provider observed
+// this before job pickup, and without a backoff it repeatedly registered a
+// runner that could not start. Scope the known failure marker to host-mxc
+// and pre-job, non-stopping runs. Clean no-job exit without it is unchanged.
+const runnerListenerTerminated = "Runner listener exit with terminated error, stop the service, no retry needed."
+
+func placeStartFailed(provider string, gotJob, stopping bool, code int, listenerTerminated bool) bool {
+	return !gotJob && !stopping && (code == agent.ExitFailed ||
+		provider == config.ProviderHostMXC && code == agent.ExitDone && listenerTerminated)
 }
 
 // markStarted records that a job reached the runner, and which: the runner

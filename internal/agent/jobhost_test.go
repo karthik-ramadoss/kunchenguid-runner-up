@@ -43,6 +43,7 @@ type fakeHost struct {
 	files    map[string]map[string][]byte
 	input    []byte
 	share    config.Share
+	provider string
 	fail     map[string]int // step -> failures left
 	jobs     []*fakeJob
 	nextSID  int
@@ -99,7 +100,7 @@ func (h *fakeHost) Prepare(a Account, files map[string][]byte) error {
 	return h.call("prepare", a)
 }
 
-func (h *fakeHost) Start(a Account, password []uint16, input []byte, share config.Share) (Running, error) {
+func (h *fakeHost) Start(a Account, password []uint16, input []byte, share config.Share, provider string) (Running, error) {
 	if err := h.call("start", a); err != nil {
 		return nil, err
 	}
@@ -107,6 +108,7 @@ func (h *fakeHost) Start(a Account, password []uint16, input []byte, share confi
 	defer h.mu.Unlock()
 	h.input = append([]byte(nil), input...)
 	h.share = share
+	h.provider = provider
 	j := &fakeJob{out: strings.NewReader(h.output), exit: h.exit, stopped: make(chan struct{}), block: h.block, host: h, name: a.Name}
 	h.jobs = append(h.jobs, j)
 	return j, nil
@@ -215,7 +217,7 @@ func testFiles(req JobRequest) (map[string][]byte, error) {
 
 func newTestServer(t *testing.T, h *fakeHost) *Server {
 	t.Helper()
-	return NewServer(Options{Records: filepath.Join(t.TempDir(), "job-accounts.json"), Files: testFiles, CleanWait: time.Second}, h,
+	return NewServer(Options{Records: filepath.Join(t.TempDir(), "job-accounts.json"), Files: testFiles, CleanWait: time.Second, protectRecords: func(string) error { return nil }}, h,
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
@@ -240,6 +242,74 @@ func waitStarted(t *testing.T, h *fakeHost, n int) {
 			t.Fatalf("%d of %d jobs started", h.started(), n)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestAccountMXCWireModeFailsClosedBeforeHostWork(t *testing.T) {
+	h := newFakeHost()
+	s := newTestServer(t, h)
+	for _, tc := range []struct {
+		provider string
+		op       string
+		message  string
+	}{
+		{jobProviderAccountMXC, "run", "not enabled"},
+		{"other", "run", "unknown account job provider"},
+		{jobProviderAccountMXC, "probe", "not enabled"},
+		{jobProviderAccountMXC, "clean", "only for run and probe requests"},
+		{jobProviderAccountMXC, "update", "only for run and probe requests"},
+	} {
+		req := runRequest("win-pc-1")
+		req.Provider, req.Op = tc.provider, tc.op
+		out, err := askJobHost(t, s, req)
+		if err == nil || !strings.Contains(out, tc.message) {
+			t.Fatalf("%s/%s: want refusal %q, got %v %s", tc.provider, tc.op, tc.message, err, out)
+		}
+	}
+	if calls := h.steps(); len(calls) != 0 {
+		t.Fatalf("refused mode touched host: %v", calls)
+	}
+	legacy := runRequest("win-pc-1")
+	wire, err := legacy.encode()
+	if err != nil || bytes.Contains(wire, []byte(`"provider"`)) {
+		t.Fatalf("legacy request changed: %v %s", err, wire)
+	}
+	if out, err := askJobHost(t, s, legacy); err != nil {
+		t.Fatalf("legacy run failed: %v %s", err, out)
+	}
+	if h.provider != "" {
+		t.Fatal("legacy execution unexpectedly selected MXC")
+	}
+	// Enabling in the fake service requires an actual prerequisite check.
+	h2 := newFakeHost()
+	s2 := newTestServer(t, h2)
+	s2.opts.AccountMXCCheck = func() error { return errors.New("missing pinned binary") }
+	req := runRequest("win-pc-1")
+	req.Provider = jobProviderAccountMXC
+	if out, err := askJobHost(t, s2, req); err == nil || !strings.Contains(out, "missing pinned binary") {
+		t.Fatalf("missing dependency accepted: %v %s", err, out)
+	}
+	if len(h2.steps()) != 0 {
+		t.Fatal("missing dependency touched host")
+	}
+	s2.opts.AccountMXCCheck = func() error { return nil }
+	probe := JobRequest{Version: jobRequestVersion, Op: "probe", Provider: jobProviderAccountMXC}
+	if out, err := askJobHost(t, s2, probe); err != nil || !strings.Contains(out, "account-mxc-experimental") {
+		t.Fatalf("probe: %v %s", err, out)
+	}
+	req.AllowForks = true
+	if out, err := askJobHost(t, s2, req); err == nil || !strings.Contains(out, "fork guard required") {
+		t.Fatalf("untrusted request: %v %s", err, out)
+	}
+	if len(h2.steps()) != 0 {
+		t.Fatal("probe or rejected fork touched host")
+	}
+	req.AllowForks = false
+	if out, err := askJobHost(t, s2, req); err != nil {
+		t.Fatalf("opt-in fake host: %v %s", err, out)
+	}
+	if h2.provider != jobProviderAccountMXC || string(h2.input) != registration+"\n" {
+		t.Fatal("provider or stdin not conveyed")
 	}
 }
 
@@ -680,7 +750,7 @@ func TestTheServiceInstallsOnlyANewerReleaseTheSigningKeySigned(t *testing.T) {
 	key, checksums, sig, archive := signedRelease(t)
 	var installed []string
 	h := newFakeHost()
-	s := NewServer(Options{Records: filepath.Join(t.TempDir(), "job-accounts.json"), Files: testFiles, CleanWait: time.Second,
+	s := NewServer(Options{Records: filepath.Join(t.TempDir(), "job-accounts.json"), Files: testFiles, CleanWait: time.Second, protectRecords: func(string) error { return nil },
 		Platform: "windows-amd64", Keys: []ed25519.PublicKey{key},
 		Update: func(v string, b []byte) error {
 			if !bytes.Equal(b, archive("runner-up-v9.0.2-windows-amd64.zip")) {

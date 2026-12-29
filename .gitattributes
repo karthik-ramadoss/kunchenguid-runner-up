@@ -1,3 +1,6 @@
 # The signed checksums fixture is signed byte for byte; a checkout must not
 # change its line endings.
 internal/release/testdata/** -text
+
+# Preserve the verified vendor diff; blank context lines contain one space.
+patches/mxc-cwd-ancestor-list.patch -text whitespace=-blank-at-eol

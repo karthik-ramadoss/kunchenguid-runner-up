@@ -17,6 +17,43 @@ import (
 // service makes and deletes; the agent only asks the service over its pipe.
 type accountProvider struct{}
 
+// accountMXCProvider is an explicit service request, never an alias for account.
+// Static service opt-in and artifact checks precede any account creation.
+type accountMXCProvider struct{}
+
+func (accountMXCProvider) run(ctx context.Context, a *AgentRun, jit string, out io.Writer) error {
+	conn, err := dialService()
+	if err != nil {
+		return err
+	}
+	return askService(ctx, conn, JobRequest{
+		Version: jobRequestVersion, Op: "run", Provider: jobProviderAccountMXC, Place: a.Place,
+		Cores: a.Cores, MemoryMB: a.MemoryMB, AllowForks: a.AllowForks, Registration: jit,
+	}, out)
+}
+
+func (accountMXCProvider) clean(ctx context.Context, a *AgentRun) error {
+	return accountProvider{}.clean(ctx, a)
+}
+
+func accountMXCReady() string {
+	conn, err := dialService()
+	if err != nil {
+		return err.Error()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var answer strings.Builder
+	if err := askService(ctx, conn, JobRequest{Version: jobRequestVersion, Op: "probe", Provider: jobProviderAccountMXC}, &answer); err != nil {
+		return err.Error()
+	}
+	if !strings.Contains(answer.String(), " account-mxc-experimental") {
+		return "account-mxc service capability is missing"
+	}
+	// Static capability only; real disposable-account CI remains experimental.
+	return "ok"
+}
+
 func (accountProvider) run(ctx context.Context, a *AgentRun, jit string, out io.Writer) error {
 	conn, err := dialService()
 	if err != nil {

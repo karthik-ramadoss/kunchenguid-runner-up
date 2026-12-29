@@ -115,10 +115,10 @@ func machineAddMain(args []string) int {
 	sshDest := fs.String("ssh", "", `the machine for ssh, with any options, such as "ci@box" or "-p 2222 ci@10.0.0.5"; empty is this machine`)
 	agent := fs.String("agent", "", "runner-up's path on the machine; runner-up on its PATH by default")
 	install := fs.String("install", "", "a runner-up build for the machine to copy there when it has none; this program by default when the machine matches it")
-	provider := fs.String("provider", "", "docker or kvm on Linux, tart, host or container on a Mac, account or hyperv on Windows; docker, tart or account by default")
-	image := fs.String("image", "", "the runner image (docker), the base cloud image's path on the machine (kvm, hyperv), the tart image to clone (tart), or the Linux image guests start from (container)")
+	provider := fs.String("provider", "", "docker, podman or kvm on Linux, tart, host, host-mxc or container on a Mac, account, account-mxc or hyperv on Windows; docker, tart or account by default")
+	image := fs.String("image", "", "the runner image (docker, podman), the base cloud image's path on the machine (kvm, hyperv), the tart image to clone (tart), or the Linux image guests start from (container)")
 	hvSwitch := fs.String("switch", "", "the Hyper-V switch a hyperv place joins; the Default Switch by default")
-	places := fs.Int("places", 0, "how many places; as many as the budget fits by default, at most 2 tart places and 1 host place")
+	places := fs.Int("places", 0, "how many places; as many as the budget fits by default, at most 2 tart places; host and host-mxc default to one place")
 	cores := fs.Int("place-cores", 0, "cores each place gets; 4 for tart, 2 otherwise")
 	memory := fs.Int("place-memory", 0, "memory each place gets, in MB; 8192 for tart, 4096 otherwise")
 	diskGB := fs.Int("disk-gb", 0, "a KVM or Hyper-V place's disk size in GB, or the size a tart clone grows to")
@@ -159,10 +159,17 @@ func machineAddMain(args []string) int {
 		return 1
 	}
 	if pr.OS == "windows" {
-		fmt.Printf("%s: %s/%s, %d cores, %d MB, account: %s, hyperv: %s\n", name, pr.OS, pr.Arch, pr.Cores, pr.MemoryMB, pr.Account, pr.HyperV)
+		fmt.Printf("%s: %s/%s, %d cores, %d MB, account: %s, hyperv: %s", name, pr.OS, pr.Arch, pr.Cores, pr.MemoryMB, pr.Account, pr.HyperV)
+		if pr.AccountMXC != "" {
+			fmt.Printf(", account-mxc: %s", pr.AccountMXC)
+		}
+		fmt.Println()
 	} else {
 		fmt.Printf("%s: %s/%s, %d cores, %d MB, docker: %s, kvm: %s, tart: %s, host: %s",
 			name, pr.OS, pr.Arch, pr.Cores, pr.MemoryMB, pr.Docker, pr.KVM, pr.Tart, pr.Host)
+		if pr.OS == "darwin" && pr.HostMXC != "" {
+			fmt.Printf(", host-mxc: %s", pr.HostMXC)
+		}
 		if pr.OS == "darwin" && pr.Container != "" {
 			fmt.Printf(", container: %s", pr.Container)
 		}
@@ -197,8 +204,8 @@ type placeOptions struct {
 // addMachine adds machine m, as probed, to cfg with its places.
 // placeKind names each provider's places in messages.
 var placeKind = map[string]string{
-	config.ProviderDocker: "Docker", config.ProviderKVM: "KVM", config.ProviderTart: "tart", config.ProviderHost: "host",
-	config.ProviderAccount: "account", config.ProviderHyperV: "Hyper-V", config.ProviderContainer: "Apple container",
+	config.ProviderDocker: "Docker", config.ProviderPodman: "Podman", config.ProviderKVM: "KVM", config.ProviderTart: "tart", config.ProviderHost: "host", config.ProviderHostMXC: "host-mxc",
+	config.ProviderAccount: "account", config.ProviderAccountMXC: "account-mxc", config.ProviderHyperV: "Hyper-V", config.ProviderContainer: "Apple container",
 }
 
 func addMachine(cfg *config.Config, m config.Machine, pr agent.Probe, o placeOptions) error {
@@ -214,7 +221,7 @@ func addMachine(cfg *config.Config, m config.Machine, pr agent.Probe, o placeOpt
 		if o.Provider == "" {
 			o.Provider = config.ProviderTart
 		}
-		if o.Provider == config.ProviderDocker || o.Provider == config.ProviderKVM {
+		if o.Provider == config.ProviderDocker || o.Provider == config.ProviderPodman || o.Provider == config.ProviderKVM {
 			return fmt.Errorf("%s runs %s; %s places run on Linux machines only: use tart, host or container", m.Name, pr.OS, o.Provider)
 		}
 	case "windows":
@@ -224,6 +231,15 @@ func addMachine(cfg *config.Config, m config.Machine, pr agent.Probe, o placeOpt
 		}
 	default:
 		return fmt.Errorf("%s runs %s; this version runs places on Linux, macOS and Windows only", m.Name, pr.OS)
+	}
+	if o.Provider == config.ProviderPodman && pr.OS != "linux" {
+		return fmt.Errorf("%s runs %s; Podman places require Linux", m.Name, pr.OS)
+	}
+	if o.Provider == config.ProviderHostMXC && (pr.OS != "darwin" || pr.Arch != "arm64") {
+		return fmt.Errorf("%s runs %s/%s; host-mxc requires macOS on Apple Silicon", m.Name, pr.OS, pr.Arch)
+	}
+	if o.Provider == config.ProviderAccountMXC && (pr.OS != "windows" || pr.Arch != "amd64") {
+		return fmt.Errorf("%s runs %s/%s; account-mxc requires Windows x64", m.Name, pr.OS, pr.Arch)
 	}
 	if slices.Contains(config.WindowsProviders, o.Provider) && pr.OS != "windows" {
 		return fmt.Errorf("%s runs %s; %s places run on Windows machines only", m.Name, pr.OS, o.Provider)
@@ -285,7 +301,7 @@ func addMachine(cfg *config.Config, m config.Machine, pr agent.Probe, o placeOpt
 		switch o.Provider {
 		case config.ProviderTart:
 			n = min(n, agent.MacOSVMLimit)
-		case config.ProviderHost:
+		case config.ProviderHost, config.ProviderHostMXC:
 			n = 1
 		}
 	}

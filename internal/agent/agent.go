@@ -89,14 +89,20 @@ func providerFor(name string) (provider, error) {
 	switch name {
 	case config.ProviderDocker:
 		return dockerProvider{}, nil
+	case config.ProviderPodman:
+		return dockerProvider{podman: true}, nil
 	case config.ProviderKVM:
 		return kvmProvider{}, nil
 	case config.ProviderTart:
 		return tartProvider{}, nil
 	case config.ProviderHost:
 		return hostProvider{}, nil
+	case config.ProviderHostMXC:
+		return hostMXCProvider{}, nil
 	case config.ProviderAccount:
 		return accountProvider{}, nil
+	case config.ProviderAccountMXC:
+		return accountMXCProvider{}, nil
 	case config.ProviderHyperV:
 		return hypervProvider{}, nil
 	case config.ProviderContainer:
@@ -168,7 +174,7 @@ func AgentMain(args []string) int {
 	}
 	fs := flag.NewFlagSet("agent "+args[0], flag.ContinueOnError)
 	a := &AgentRun{}
-	fs.StringVar(&a.Provider, "provider", "", "docker, kvm, tart, host, account, hyperv or container")
+	fs.StringVar(&a.Provider, "provider", "", "docker, podman, kvm, tart, host, host-mxc, account, account-mxc, hyperv or container")
 	fs.StringVar(&a.Place, "place", "", "the place's id")
 	fs.IntVar(&a.Cores, "cores", 2, "cores the place gets")
 	fs.IntVar(&a.MemoryMB, "memory", 4096, "memory the place gets, in MB")
@@ -367,12 +373,15 @@ type Probe struct {
 	Cores    int    `json:"cores"`
 	MemoryMB int    `json:"memoryMB"`
 	Docker   string `json:"docker"`
+	Podman   string `json:"podman,omitempty"`
 	KVM      string `json:"kvm"`
 	Tart     string `json:"tart"`
 	Host     string `json:"host"`
+	HostMXC  string `json:"hostMXC,omitempty"`
 	// Account and HyperV are for Windows machines.
-	Account string `json:"account,omitempty"`
-	HyperV  string `json:"hyperv,omitempty"`
+	Account    string `json:"account,omitempty"`
+	AccountMXC string `json:"accountMXC,omitempty"`
+	HyperV     string `json:"hyperv,omitempty"`
 	// Container is empty from an agent older than its reading.
 	Container string `json:"container,omitempty"`
 }
@@ -382,14 +391,20 @@ func (p *Probe) reading(provider string) *string {
 	switch provider {
 	case config.ProviderDocker:
 		return &p.Docker
+	case config.ProviderPodman:
+		return &p.Podman
 	case config.ProviderKVM:
 		return &p.KVM
 	case config.ProviderTart:
 		return &p.Tart
 	case config.ProviderHost:
 		return &p.Host
+	case config.ProviderHostMXC:
+		return &p.HostMXC
 	case config.ProviderAccount:
 		return &p.Account
+	case config.ProviderAccountMXC:
+		return &p.AccountMXC
 	case config.ProviderHyperV:
 		return &p.HyperV
 	case config.ProviderContainer:
@@ -418,15 +433,28 @@ func probe() Probe {
 		case slices.Contains(config.WindowsProviders, name) == windows:
 			*p.reading(name) = pr.ready()
 		case windows:
-			*p.reading(name) = "Windows machines run account and hyperv places"
+			*p.reading(name) = "Windows machines run account, account-mxc and hyperv places"
 		}
 	}
 	return p
 }
 
-func (dockerProvider) ready() string {
+func (p dockerProvider) ready() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	if p.podman {
+		if runtime.GOOS != "linux" {
+			return "Podman places require a local rootless Linux engine"
+		}
+		out, err := exec.CommandContext(ctx, p.executable(), p.commandArgs("info", "--format", "{{.Host.Security.Rootless}}")...).CombinedOutput()
+		if err != nil {
+			return FirstLine(string(out), err)
+		}
+		if strings.TrimSpace(string(out)) != "true" {
+			return "Podman engine is not rootless"
+		}
+		return "ok"
+	}
 	if out, err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil {
 		return FirstLine(string(out), err)
 	}
@@ -437,6 +465,7 @@ func (kvmProvider) ready() string            { return kvmReady() }
 func (tartProvider) ready() string           { return tartReady() }
 func (hostProvider) ready() string           { return hostReady() }
 func (accountProvider) ready() string        { return accountReady() }
+func (accountMXCProvider) ready() string     { return accountMXCReady() }
 func (hypervProvider) ready() string         { return hypervReady() }
 func (appleContainerProvider) ready() string { return containerReady() }
 
